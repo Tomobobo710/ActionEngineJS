@@ -1064,8 +1064,10 @@ class ObjectShader {
             vec3 pointL = normalize(light.position - vWorldPos);
             float pointNdotL = max(dot(N, pointL), 0.0);
             
-            // Distance attenuation
+            // Distance attenuation. pointFalloff is exactly 0 at d >= radius, so a fragment outside the
+            // light's reach skips the BRDF below; the sum is unchanged.
             float pointDistance = length(vWorldPos - light.position);
+            if (pointDistance >= light.radius) continue;
             float pointAttenuation = pointFalloff(pointDistance, light.radius);
             
             // PBR specular for point light
