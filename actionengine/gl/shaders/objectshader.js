@@ -1064,16 +1064,22 @@ class ObjectShader {
             vec3 pointL = normalize(light.position - vWorldPos);
             float pointNdotL = max(dot(N, pointL), 0.0);
             
-            // Distance attenuation
+            // Distance attenuation. pointFalloff is exactly 0 at d >= radius, so a fragment outside the
+            // light's reach skips the BRDF below; the sum is unchanged.
             float pointDistance = length(vWorldPos - light.position);
+            if (pointDistance >= light.radius) continue;
             float pointAttenuation = pointFalloff(pointDistance, light.radius);
             
             // PBR specular for point light
             vec3 pointSpecular = specularBRDF(N, pointL, V, baseF0, roughness);
             vec3 pointKD = (vec3(1.0) - pointSpecular) * (1.0 - metallic);
             
-            // Shadow for point light
+            // Shadow for point light. ProgramManager defines AE_NO_POINT_SHADOWS when no point light has a
+            // live shadow map (every uPointShadowsEnabledN is 0), which makes this block a no-op anyway;
+            // compiling it out stops backends that cannot branch around texture sampling (ANGLE/D3D11)
+            // from paying for all four cube lookups on every light, every fragment.
             float pointShadow = 1.0;
+#ifndef AE_NO_POINT_SHADOWS
             if (light.shadowsEnabled) {
                 int lightIdx = i % 4;
                 switch(lightIdx) {
@@ -1103,6 +1109,7 @@ class ObjectShader {
                         break;
                 }
             }
+#endif
             
             // PBR point light contribution
             pointLightColors += (pointKD * baseColor.rgb * RECIPROCAL_PI + pointSpecular) * pointNdotL * 
