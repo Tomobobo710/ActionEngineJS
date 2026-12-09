@@ -5,6 +5,10 @@ class ProgramManager {
 
         // Current active variant
         this.currentVariant = "default";
+        // Point-light shadow code in the object shader is compiled out (AE_NO_POINT_SHADOWS) while no point light
+        // has a live shadow map. ActionRenderer3D flips this per frame via setPointShadowsCompiled(); each
+        // variant is compiled at most twice (with and without), then served from _objectProgramCache.
+        this.pointShadowsCompiled = true;
 
         // Store shader programs
         this.objectProgram = null;
@@ -276,7 +280,8 @@ class ProgramManager {
             // swap, especially if a game ever swaps variants more than once per session/frame).
             if (!this._objectProgramCache) this._objectProgramCache = new Map();
 
-            let cached = this._objectProgramCache.get(variant);
+            const psKey = this.pointShadowsCompiled ? "" : "#noPointShadows";
+            let cached = this._objectProgramCache.get(variant + psKey);
             if (!cached) {
                 // Update the object shader variant (also validates the name, falling back to
                 // "default" and logging a warning if unregistered - getVertexShader/getFragmentShader
@@ -284,14 +289,16 @@ class ProgramManager {
                 this.objectShader.setVariant(variant);
                 const resolvedVariant = this.objectShader.getCurrentVariant();
 
+                let fragmentSource = this.objectShader.getFragmentShader();
+                if (!this.pointShadowsCompiled) fragmentSource = ProgramManager.addDefine(fragmentSource, "AE_NO_POINT_SHADOWS");
                 const program = this.createShaderProgram(
                     this.objectShader.getVertexShader(),
-                    this.objectShader.getFragmentShader(),
-                    `object_shader_${resolvedVariant}`
+                    fragmentSource,
+                    `object_shader_${resolvedVariant}${psKey}`
                 );
                 cached = { program, locations: this.getStandardShaderLocations(program), variant: resolvedVariant };
-                this._objectProgramCache.set(resolvedVariant, cached);
-                if (resolvedVariant !== variant) this._objectProgramCache.set(variant, cached); // cache the miss too
+                this._objectProgramCache.set(resolvedVariant + psKey, cached);
+                if (resolvedVariant !== variant) this._objectProgramCache.set(variant + psKey, cached); // cache the miss too
             } else {
                 this.objectShader.currentVariant = cached.variant; // keep ObjectShader's own state in sync, no recompile
             }
@@ -313,6 +320,29 @@ class ProgramManager {
             console.error(`[ProgramManager] Error setting object shader variant: ${e.message}`);
             return this.currentVariant; // Return previous variant on error
         }
+    }
+
+    /**
+     * Insert `#define NAME` right after the source's #version line (GLSL requires #version first).
+     * A source with no #version gets the define prepended.
+     */
+    static addDefine(source, name) {
+        const m = /^[ \t\r\n]*#version[^\n]*\n/.exec(source);
+        return m ? source.slice(0, m[0].length) + `#define ${name}\n` + source.slice(m[0].length) : `#define ${name}\n` + source;
+    }
+
+    /**
+     * Compile the object shader with or without its point-light shadow code. Without it is pixel-identical
+     * whenever no point light has a live shadow map, and much cheaper on backends that cannot branch around
+     * texture sampling (Chrome/ANGLE on D3D11). A no-op when the state is unchanged; a switch reuses the
+     * cached program after the first compile. Variants whose source lacks the #ifndef are unaffected.
+     * @param {boolean} enabled - true when any point light needs its shadow sampled this frame
+     */
+    setPointShadowsCompiled(enabled) {
+        enabled = !!enabled;
+        if (enabled === this.pointShadowsCompiled) return;
+        this.pointShadowsCompiled = enabled;
+        if (this.objectShader) this.setObjectShaderVariant(this.currentVariant);
     }
 
     /**

@@ -283,6 +283,15 @@ class ActionRenderer3D {
         // Note: Shadow uniform values are now set in ObjectRenderer3D.setupObjectShader()
         // This eliminates redundant getUniformLocation() calls
         try {
+            // Compile the point-shadow lookups into the object shader only while one of the four shadow slots
+            // would actually be sampled: the same condition LightManager uses to set uPointShadowsEnabledN.
+            const pls = this.lightManager.pointLights;
+            let pointShadowsLive = false;
+            for (let i = 0; i < pls.length && i < 4; i++) {
+                if (pls[i] && pls[i].castsShadows && pls[i].shadowTexture) { pointShadowsLive = true; break; }
+            }
+            this.programManager.setPointShadowsCompiled(pointShadowsLive);
+
             const program = this.programManager.getObjectProgram();
             if (program) {
                 this.gl.useProgram(program);
