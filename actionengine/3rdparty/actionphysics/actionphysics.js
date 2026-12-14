@@ -1,4 +1,4 @@
-// ActionPhysics 0.1.0 — built 2026-12-14T13:50:47.411Z
+// ActionPhysics 0.1.0 — built 2026-12-14T15:43:29.877Z
 // ==== src/intro.js ====
 (function (root, factory) {
     'use strict';
@@ -3129,6 +3129,19 @@ class MeshShape extends Shape {
         this.vertices = vertices;
         this.indices = indices;
         this.triangleCount = (indices.length / 3) | 0;
+        // A mesh's shape is fixed at construction (to change it, build a new MeshShape), so its local bounds are
+        // computed once here. Moving or rotating the body doesn't touch them: RigidBody._recomputeAABB rotates these
+        // local bounds into the world every step.
+        const box = this._localAABB = new AABB();
+        for (let i = 0; i < vertices.length; i++) {
+            const p = vertices[i];
+            if (p.x < box.min.x) box.min.x = p.x;
+            if (p.y < box.min.y) box.min.y = p.y;
+            if (p.z < box.min.z) box.min.z = p.z;
+            if (p.x > box.max.x) box.max.x = p.x;
+            if (p.y > box.max.y) box.max.y = p.y;
+            if (p.z > box.max.z) box.max.z = p.z;
+        }
     }
 
     triangleAt(i, outA, outB, outC) {
@@ -3144,17 +3157,9 @@ class MeshShape extends Shape {
     }
 
     localAABBInto(out) {
-        out.setEmpty();
-        const verts = this.vertices;
-        for (let i = 0; i < verts.length; i++) {
-            const p = verts[i];
-            if (p.x < out.min.x) out.min.x = p.x;
-            if (p.y < out.min.y) out.min.y = p.y;
-            if (p.z < out.min.z) out.min.z = p.z;
-            if (p.x > out.max.x) out.max.x = p.x;
-            if (p.y > out.max.y) out.max.y = p.y;
-            if (p.z > out.max.z) out.max.z = p.z;
-        }
+        const box = this._localAABB;
+        out.min.x = box.min.x; out.min.y = box.min.y; out.min.z = box.min.z;
+        out.max.x = box.max.x; out.max.y = box.max.y; out.max.z = box.max.z;
         return out;
     }
 
