@@ -1,4 +1,4 @@
-// ActionPhysics 0.1.0 — built 2026-09-18T23:31:18.991Z
+// ActionPhysics 0.1.0 — built 2026-12-14T12:58:11.926Z
 // ==== src/intro.js ====
 (function (root, factory) {
     'use strict';
@@ -9530,8 +9530,15 @@ Queries._advance = function (support, placedMover, start, dirX, dirY, dirZ, full
             return Queries._finishHit(start, dirX, dirY, dirZ, traveled, fullLen, lastGoodNx, lastGoodNy, lastGoodNz);
         }
         lastGoodNx = result.normal.x; lastGoodNy = result.normal.y; lastGoodNz = result.normal.z;
-        if (traveled + result.distance > fullLen) return null;
-        traveled += result.distance;
+        // Conservative advancement: the gap can only close as fast as the motion heads INTO it. Stepping the raw gap
+        // along the sweep stalls when sliding past a nearby surface (a 1 mm gap -> 1 mm steps until the iteration cap,
+        // which then reported no hit). Step gap / closing rate instead; not closing at all = this sweep can't hit it.
+        const nl = Math.sqrt(lastGoodNx * lastGoodNx + lastGoodNy * lastGoodNy + lastGoodNz * lastGoodNz) || 1;
+        const closing = -(lastGoodNx * ux + lastGoodNy * uy + lastGoodNz * uz) / nl;
+        if (closing <= 1e-6) return null;
+        const step = result.distance / closing;
+        if (traveled + step > fullLen) return null;
+        traveled += step;
         placedMover.position.set(start.x + ux * traveled, start.y + uy * traveled, start.z + uz * traveled);
         support.refresh();
     }
