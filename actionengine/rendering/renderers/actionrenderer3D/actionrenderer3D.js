@@ -29,6 +29,7 @@ class ActionRenderer3D {
         this.debugRenderer = new DebugRenderer3D(this.gl, this.programManager, this.lightManager, this.glStateManager);
         this.weatherRenderer = new WeatherRenderer3D(this.gl, this.programManager);
         this._sunSprite = this._createSunSprite();
+        this.skyRenderer = new SkyRenderer3D(this.gl, this.programManager);
 
         // ObjectRenderer3D already created above - just update the lightManager reference now
         this.objectRenderer.lightManager = this.lightManager;
@@ -291,6 +292,7 @@ class ActionRenderer3D {
                 if (pls[i] && pls[i].castsShadows && pls[i].shadowTexture) { pointShadowsLive = true; break; }
             }
             this.programManager.setPointShadowsCompiled(pointShadowsLive);
+            this.programManager.syncProceduralMaterials();     // a procedural material registered since the last build
 
             const program = this.programManager.getObjectProgram();
             if (program) {
@@ -299,6 +301,14 @@ class ActionRenderer3D {
             }
         } catch (error) {
             console.error("Error setting up lights:", error);
+        }
+
+        // The sky behind everything (SkyRenderer3D: drawn unless the profile hides it, or the game chose a flat clearColor
+        // and the profile sets no sky of its own)
+        if (camera && this.programManager.getCurrentVariant() !== "virtualboy") {
+            this.glStateManager.setupState("sky");
+            const canvas = this.gl.canvas;
+            this.skyRenderer.render(camera, this.lightManager.constants, canvas.width / canvas.height, !!renderData.clearColor);
         }
 
         // Render objects (shadow uniform values now set internally in ObjectRenderer3D)

@@ -75,11 +75,20 @@ class LightManager {
         );
 
         mainLight.setIntensity(this.constants.LIGHT_INTENSITY.value);
+        if (this.constants.SUN_COLOR) LightManager.applySunColor(mainLight, this.constants.SUN_COLOR);
 
         // Add to the list of directional lights
         this.directionalLights.push(mainLight);
 
         return mainLight;
+    }
+
+    /**
+     * Tint the sun: color [r, g, b], white = [1, 1, 1]. A light's colour is stored at 0.3 for white (the brightness comes
+     * from its intensity), so the tint is scaled to match.
+     */
+    static applySunColor(light, color) {
+        light.setColor(new Vector3(color[0] * 0.3, color[1] * 0.3, color[2] * 0.3));
     }
 
     /**

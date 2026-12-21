@@ -31,6 +31,9 @@ class LightingConstants {
         // replaces the old flat-gray ambient so shadowed/indirect areas don't read dead-flat.
         this.AMBIENT_SKY_COLOR = { r: 0.55, g: 0.65, b: 0.85 }; // cool sky
         this.AMBIENT_GROUND_COLOR = { r: 0.35, g: 0.3, b: 0.25 }; // warm bounce
+        // The sky (SkyRenderer3D): null = made from the ambient colours above, reflected but not drawn
+        this.SKY = null;
+        this.SUN_COLOR = null;          // [r, g, b] tint of the sun, white = [1, 1, 1] (lighting profile sun.color); null = untinted
         // Linear-HDR output controls: exposure scales pre-tonemap, tonemap = ACES filmic + sRGB encode.
         this.EXPOSURE = { value: 1.0, min: 0.1, max: 4.0, step: 0.05 };
         this.TONEMAP = true;
