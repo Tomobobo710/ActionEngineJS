@@ -564,6 +564,7 @@ class ActionOmnidirectionalShadowLight extends ActionLight {
             this.shadowProgram
         );
         gl.bindVertexArray(shadowVAO);
+        this.objectRenderer.bindShadowMask(mesh, object._textureSet || null, this.shadowLocations, this.shadowProgram);
 
         // Bind bone matrix UBO if object has animations
         if (object && typeof object.getBoneMatrices === "function" && this.objectRenderer?.uboManager) {
