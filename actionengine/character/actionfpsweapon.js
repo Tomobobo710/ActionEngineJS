@@ -319,7 +319,7 @@ class ActionFPSWeapon {
             // splash physics through applyKnockback below, not a raw impulse — the kinematic body's
             // velocity is overwritten by the controller every tick regardless, and an impulse on the
             // ghost feeds back into the player as knockback via _readGhostKnockback (self-splash).
-            if (obj.body.goblinBody && obj.body.goblinBody.isKinematicCharacter) continue;
+            if (obj.body.backendBody && obj.body.backendBody.isKinematicCharacter) continue;
             const bp = obj.body.position;
             const ox = bp.x - x, oy = bp.y - y, oz = bp.z - z;
             const d = Math.hypot(ox, oy, oz);

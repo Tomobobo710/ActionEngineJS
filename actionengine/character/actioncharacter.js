@@ -59,7 +59,7 @@ class ActionCharacter extends RenderableObject {
 
         // Wrap the controller's backend body in the engine's physics wrapper so this character
         // touches physics through the SAME contract as everything else (ActionRigidBody3D) — no
-        // raw Goblin body on the public surface. (The Goblin.CharacterController itself still
+        // raw backend body on the public surface. (The backend's CharacterController itself still
         // drives motion; this hides the body, the part that was leaking the backend.)
         this.body = new ActionRigidBody3D(this.controller.body);
 
@@ -85,7 +85,7 @@ class ActionCharacter extends RenderableObject {
         ));
         this.characterVisualYOffset = 0.075;
         // Add character body to physics world (the world's add takes the backend body).
-        this.game.physicsWorld.getWorld().addRigidBody(this.body.goblinBody);
+        this.game.physicsWorld.getWorld().addRigidBody(this.body.backendBody);
 
         // Initial visual update to populate triangles
         this.updateVisual();

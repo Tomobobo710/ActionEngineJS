@@ -106,10 +106,19 @@ class ActionRigidBody3D {
     }
     
     /**
-     * Get the underlying Goblin body
+     * The physics backend's own body under this wrapper (a PhysicsBackend.RigidBody: an ActionPhysicsJS
+     * body, or a Goblin body when Goblin is the backend). Physics queries return these; wrap() goes back.
+     */
+    get backendBody() {
+        return this._body;
+    }
+
+    /**
+     * Old name for backendBody, from when Goblin was the only backend. Kept so existing code (e.g. the
+     * FPS character's body flags) keeps working; it is the backend's body whichever backend runs.
      */
     get goblinBody() {
-        return this._body;
+        return this.backendBody;
     }
     
     // === Mass & Static ===
@@ -155,18 +164,26 @@ class ActionRigidBody3D {
         return this._body.position;
     }
     
+    // Setting position / rotation on a body that is in a world goes through the world's setBodyTransform,
+    // which also marks the body's bounds stale (so collision sees where it is now) and wakes anything
+    // resting on it (a crate on a moved lift). Outside a world (or on a backend without it) the fields are
+    // written directly.
     set position(value) {
+        const w = this._body.world;
+        if (w && w.setBodyTransform) { w.setBodyTransform(this._body, { x: value.x, y: value.y, z: value.z }, null); return; }
         this._body.position.x = value.x;
         this._body.position.y = value.y;
         this._body.position.z = value.z;
         this._body.updateDerived();
     }
-    
+
     get rotation() {
         return this._body.rotation;
     }
-    
+
     set rotation(value) {
+        const w = this._body.world;
+        if (w && w.setBodyTransform) { w.setBodyTransform(this._body, null, { x: value.x, y: value.y, z: value.z, w: value.w }); return; }
         this._body.rotation.x = value.x;
         this._body.rotation.y = value.y;
         this._body.rotation.z = value.z;
@@ -180,7 +197,10 @@ class ActionRigidBody3D {
         return this._body.linear_velocity;
     }
     
+    // Setting a non-zero velocity wakes a sleeping body (otherwise it would be ignored until something
+    // else woke it), the same as applyImpulse does.
     set linearVelocity(value) {
+        if ((value.x || value.y || value.z) && this._body.wakeUp && this._body.isAwake === false) this._body.wakeUp();
         this._body.linear_velocity.x = value.x;
         this._body.linear_velocity.y = value.y;
         this._body.linear_velocity.z = value.z;
@@ -191,6 +211,7 @@ class ActionRigidBody3D {
     }
     
     set angularVelocity(value) {
+        if ((value.x || value.y || value.z) && this._body.wakeUp && this._body.isAwake === false) this._body.wakeUp();
         this._body.angular_velocity.x = value.x;
         this._body.angular_velocity.y = value.y;
         this._body.angular_velocity.z = value.z;

@@ -38,102 +38,24 @@ class ActionPhysicsWorld3D {
     fixed_update(fixedDeltaTime) {
         if (!this.world || this.isPaused) return;
 
-        // Store pre-physics state for objects that need to know if they've moved
-        const movedObjects = new Set();
+        // Step physics with the fixed timestep
+        this.world.step(fixedDeltaTime);
 
-        // Capture pre-step positions and rotations for moving objects
-        this.objects.forEach((object) => {
-            if (object.body && !object.body.is_static) {
-                movedObjects.add(object);
-            }
-        });
-
-        try {
-            // Step physics with the fixed timestep
-            this.world.step(fixedDeltaTime);
-
-            // Invoke world-level contact listeners
-            if (this._contactListeners.length > 0) {
-                PhysicsBackend.eachManifold(this.world, (manifold) => {
-                    for (let i = 0; i < this._contactListeners.length; i++) {
-                        this._contactListeners[i](manifold);
-                    }
-                });
-            }
-
-            // Update visual state for all objects
-            this.objects.forEach((object) => {
-                if (typeof object.updateVisual === "function") {
-                    object.updateVisual();
+        // Invoke world-level contact listeners
+        if (this._contactListeners.length > 0) {
+            PhysicsBackend.eachManifold(this.world, (manifold) => {
+                for (let i = 0; i < this._contactListeners.length; i++) {
+                    this._contactListeners[i](manifold);
                 }
             });
-        } catch (error) {
-            if (error.toString().includes("silhouette")) {
-                console.error("===== SILHOUETTE ERROR DETECTED =====");
-                console.error("Error message:", error.message);
-                console.error("Error stack:", error.stack);
-
-                // Log object counts and world state
-                console.error("Physics objects count:", this.objects.size);
-                console.error("Rigid bodies count:", this.world.rigid_bodies.length);
-
-                // Log character information if available
-                if (window.gameCharacter) {
-                    console.error("Character information:");
-                    console.error("  - Type:", window.gameCharacter.constructor.name);
-                    console.error(
-                        "  - Position:",
-                        window.gameCharacter.body.position.x,
-                        window.gameCharacter.body.position.y,
-                        window.gameCharacter.body.position.z
-                    );
-                    console.error("  - Has body?", !!window.gameCharacter.body);
-                    console.error("  - Body in world?", this.world.rigid_bodies.includes(window.gameCharacter.body));
-                }
-
-                // Log object pool sizes - these are key to understanding the issue
-                if (window.Goblin && window.Goblin.ObjectPool) {
-                    console.error("Goblin object pools:");
-                    Object.keys(window.Goblin.ObjectPool.pools).forEach((key) => {
-                        console.error(`  - ${key}: ${window.Goblin.ObjectPool.pools[key].length} objects`);
-                    });
-                }
-
-                // Continue execution - skip this physics step
-                console.error("Skipping current physics step due to error");
-
-                // Log a counter of how many times this has happened
-                this._silhouetteErrorCount = (this._silhouetteErrorCount || 0) + 1;
-                console.error(`Total silhouette errors: ${this._silhouetteErrorCount}`);
-
-                // Keep track of what the character was doing when this happened
-                if (window.gameCharacter && window.gameCharacter.debugInfo) {
-                    const state = window.gameCharacter.debugInfo.state;
-                    console.error("Character state when error occurred:", state ? state.current : "unknown");
-                }
-
-                // Store detailed information for later analysis
-                if (!window._silhouetteErrorLog) window._silhouetteErrorLog = [];
-                window._silhouetteErrorLog.push({
-                    timestamp: new Date().toISOString(),
-                    errorMessage: error.message,
-                    characterPosition: window.gameCharacter
-                        ? [
-                              window.gameCharacter.body.position.x,
-                              window.gameCharacter.body.position.y,
-                              window.gameCharacter.body.position.z
-                          ]
-                        : null,
-                    characterState:
-                        window.gameCharacter && window.gameCharacter.debugInfo
-                            ? window.gameCharacter.debugInfo.state.current
-                            : null
-                });
-            } else {
-                // Re-throw any other errors
-                throw error;
-            }
         }
+
+        // Update visual state for all objects
+        this.objects.forEach((object) => {
+            if (typeof object.updateVisual === "function") {
+                object.updateVisual();
+            }
+        });
     }
 
     update(deltaTime) {
@@ -158,15 +80,15 @@ class ActionPhysicsWorld3D {
         this.objects.add(object);
         if (object.body) {
             //console.log("[PhysicsWorld] Adding object body:", object.body);
-            // Handle both ActionRigidBody3D wrappers and raw Goblin bodies
-            const body = object.body instanceof ActionRigidBody3D ? object.body._body : object.body;
+            // Handle both ActionRigidBody3D wrappers and raw backend bodies
+            const body = object.body instanceof ActionRigidBody3D ? object.body.backendBody : object.body;
             this.world.addRigidBody(body);
         }
         if (object.rigidBodies) {
             object.rigidBodies.forEach((body) => {
                 //console.log("[PhysicsWorld] Adding object body:", body);
-                const goblinBody = body instanceof ActionRigidBody3D ? body._body : body;
-                this.world.addRigidBody(goblinBody);
+                const backendBody = body instanceof ActionRigidBody3D ? body.backendBody : body;
+                this.world.addRigidBody(backendBody);
             });
         }
         if (object.constraints) {
@@ -217,14 +139,14 @@ class ActionPhysicsWorld3D {
 
     removeObject(object) {
         if (object.body) {
-            const body = object.body instanceof ActionRigidBody3D ? object.body._body : object.body;
+            const body = object.body instanceof ActionRigidBody3D ? object.body.backendBody : object.body;
             this.world.removeRigidBody(body);
         }
         if (object.rigidBodies) {
             object.rigidBodies.forEach((body) => {
                 //console.log("[PhysicsWorld] Removing object body:", body);
-                const goblinBody = body instanceof ActionRigidBody3D ? body._body : body;
-                this.world.removeRigidBody(goblinBody);
+                const backendBody = body instanceof ActionRigidBody3D ? body.backendBody : body;
+                this.world.removeRigidBody(backendBody);
             });
         }
         if (object.constraints) {

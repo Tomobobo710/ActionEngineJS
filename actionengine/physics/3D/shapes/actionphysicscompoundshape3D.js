@@ -4,7 +4,7 @@ class ActionPhysicsCompoundShape3D extends ActionPhysicsObject3D {
         // Start with an empty triangle list - we'll add them as child shapes are added
         super([], options);
 
-        // Create the Goblin compound shape
+        // Create the physics backend's compound shape
         this.compoundShape = new PhysicsBackend.CompoundShape();
         this.body = new ActionRigidBody3D(this.compoundShape, mass, options);
         this.body.position = initialPosition;
@@ -52,14 +52,14 @@ class ActionPhysicsCompoundShape3D extends ActionPhysicsObject3D {
         // Update original data
         this.storeOriginalData();
 
-        // Recompute the body's inertia now that a child exists. The Goblin RigidBody was constructed
+        // Recompute the body's inertia now that a child exists. The backend RigidBody was constructed
         // around an EMPTY CompoundShape (see constructor), so its inertia tensor was computed with zero
         // children — CompoundShape.getInertiaTensor did mass/0 over an empty loop and returned an all-zero
         // tensor, i.e. infinite rotational inertia. That silently locks the compound at its spawn
-        // orientation (zero angular acceleration from any torque). Goblin's own examples avoid this by
+        // orientation (zero angular acceleration from any torque). The usual backend pattern avoids this by
         // building the shape FIRST and the body last; this wrapper builds body-first, so we must refresh
         // the tensor here after each child is added. Static (mass 0/Infinity) bodies don't rotate anyway.
-        const body = this.body.goblinBody;
+        const body = this.body.backendBody;
         const mass = this.body.mass;
         if (body && mass !== 0 && Number.isFinite(mass)) {
             body.inertiaTensor = this.compoundShape.getInertiaTensor(mass);
@@ -75,7 +75,7 @@ class ActionPhysicsCompoundShape3D extends ActionPhysicsObject3D {
         return triangles.map((triangle) => {
             // Create new transformed vertices
             const transformedVertices = triangle.vertices.map((vertex) => {
-                // First create a Goblin vector for the vertex
+                // First create a backend vector for the vertex
                 const goblinVec = new PhysicsBackend.Vector3(vertex.x, vertex.y, vertex.z);
 
                 // Apply rotation

@@ -3,15 +3,15 @@
  * ActionFPSController3D - Engine-side, reusable first-person character controller.
  *
  * Physics, ground/wall/slope/ladder/platform/knockback movement and netcode state are delegated
- * to a Goblin.FPSCharacterController instance held internally. This class owns everything that
+ * to the physics backend's FPSCharacterController (PhysicsBackend.FPSCharacterController), held internally. This class owns everything that
  * ISN'T physics: weapon/combat/grab/model/view components, camera framing, render-eye smoothing,
  * and the public API surface a game touches. `.body` is an ActionRigidBody3D facade over the
- * delegate's raw Goblin body, so callers keep working with ActionEngine's Vector3 the same as any
+ * delegate's raw backend body, so callers keep working with ActionEngine's Vector3 the same as any
  * other physics body in the engine.
  *
  * DESIGN SEAMS:
  *   The controller never reads input directly. Gameplay samples an input command and
- *   feeds it in, bracketing a single Goblin world step:
+ *   feeds it in, bracketing a single physics world step:
  *       const cmd = ActionFPSInput.sample(input);   // engine default sampler (or build it yourself)
  *       controller.beginStep(cmd, dt);     // pre-physics: velocity + assists
  *       physicsWorld.fixed_update(dt);     // ONE world step (all bodies)
@@ -24,11 +24,11 @@
  *   This base IS the default "kit" (instantiate it directly). A game adds an alternate kit by
  *   subclassing and overriding _updateVertical (jump/gravity) and/or _getMoveSpeed without
  *   touching ground/step/wall logic — see the reference FPS's fpskits.js
- *   (ActionJetpackController3D) for an example. These two hooks are bound onto the Goblin
+ *   (ActionJetpackController3D) for an example. These two hooks are bound onto the backend
  *   delegate at construction time (see _bindOverridableHooks) so a subclass override still runs
  *   from inside the delegate's own beginStep, exactly as if the whole controller were one class.
  *
- * Units: ActionEngine's Goblin world is in METERS (gravity -9.81); defaults are in
+ * Units: ActionEngine's physics world is in METERS (gravity -9.81); defaults are in
  * meters (a ~1.8m human ≈ 1.8 units tall). Use `scale` to resize the whole character.
  */
 class ActionFPSController3D {
@@ -65,7 +65,6 @@ class ActionFPSController3D {
      * @param {number}  options.slideSlopeAccel- Gravity-along-slope multiplier while sliding (downhill speeds up). Default 1.5.
      * @param {number}  options.slideSlopeMin - Min slope (sin of angle, 0..1) that SUSTAINS a slide at any speed via gravity. Default 0.2; Infinity disables.
      * @param {number}  options.slideSlopeFriction- Cross-slope bleed per second on a sustaining slope: carves the slide onto the fall line (pre-scale). Default 1.5.
-     * @param {number}  options.slideCoyoteFrames- Frames after dropping below slide speed a crouch press still slides (release-then-crouch). Default 5.
      * @param {boolean} options.receivePush - Enable prop→player knockback via the ghost body. Default true.
      * @param {number}  options.receiveMaxSpeed - Cap on how fast a single prop hit can knock the player. Default 16.
      * @param {number}  options.receiveKnockbackFraction - Fraction of the ghost's contact velocity transferred to the player. Default 1.
@@ -82,17 +81,16 @@ class ActionFPSController3D {
         const o = { ...options };
         if (o.position) o.position = { x: o.position.x, y: o.position.y, z: o.position.z };
 
-        // The backend's bundled FPS controller (Goblin's or ActionPhysics's, per PhysicsBackend).
-        // The field name `_goblin` is historical — it is whichever backend is selected.
-        this._goblin = new PhysicsBackend.FPSCharacterController(world, o);
+        // The physics backend's bundled FPS controller.
+        this._backend = new PhysicsBackend.FPSCharacterController(world, o);
         this._bindOverridableHooks();
 
-        // .body is a live facade over the delegate's raw Goblin body: same contract every other
+        // .body is a live facade over the delegate's raw backend body: same contract every other
         // ActionEngine physics body exposes (Vector3 position/linearVelocity), never the raw
         // backend on the public surface. Matches the existing precedent in ActionCharacter.js,
-        // which wraps a different Goblin controller's body the same way. _ghost is the same facade
-        // over the push-object solver stand-in (see Goblin.FPSCharacterController's _buildGhost).
-        this.body = new ActionRigidBody3D(this._goblin.body);
+        // which wraps a different backend controller's body the same way. _ghost is the same facade
+        // over the push-object solver stand-in (see the backend FPSCharacterController's _buildGhost).
+        this.body = new ActionRigidBody3D(this._backend.body);
         this._resyncGhost();
         this._resyncObject();
         this._syncDebugNames();
@@ -102,14 +100,14 @@ class ActionFPSController3D {
         this._buildComponents(o);
     }
 
-    // Bind this instance's _updateVertical/_getMoveSpeed onto the Goblin delegate as instance-level
+    // Bind this instance's _updateVertical/_getMoveSpeed onto the backend delegate as instance-level
     // overrides, so beginStep — which calls `this._updateVertical(...)` on the delegate internally —
     // actually runs whatever a subclass of ActionFPSController3D overrode. This is what lets
     // fpskits.js's ActionJetpackController3D (or any future kit) subclass this class and override
     // just the vertical hook, exactly as if the whole controller were one undivided class.
     _bindOverridableHooks() {
-        this._goblin._updateVertical = (cmd, dt) => this._updateVertical(cmd, dt);
-        this._goblin._getMoveSpeed = (cmd) => this._getMoveSpeed(cmd);
+        this._backend._updateVertical = (cmd, dt) => this._updateVertical(cmd, dt);
+        this._backend._getMoveSpeed = (cmd) => this._getMoveSpeed(cmd);
     }
 
     // Build the optional weapon / combat / model / view / input components. Each defaults ON.
@@ -147,7 +145,7 @@ class ActionFPSController3D {
 
         if (o.model !== false && typeof ActionFPSBodyModel !== "undefined") {
             const slots = this.weapon ? this.weapon.weaponDefs.length : 2;
-            this.model = new ActionFPSBodyModel(this._goblin._color, slots);
+            this.model = new ActionFPSBodyModel(this._backend._color, slots);
         } else {
             this.model = null;
         }
@@ -286,131 +284,128 @@ class ActionFPSController3D {
         return out;
     }
 
-    // ---- Delegated physics state (read-through to the Goblin controller) ----
+    // ---- Delegated physics state (read-through to the backend controller) ----
 
-    get grounded() { return this._goblin.grounded; }
-    set grounded(v) { this._goblin.grounded = v; }
-    get groundNormal() { return this._goblin.groundNormal; }
-    get _onLadder() { return this._goblin._onLadder; }
-    get velocityY() { return this._goblin.velocityY; }
-    get crouching() { return this._goblin.crouching; }
-    get scale() { return this._goblin.scale; }
-    get width() { return this._goblin.width; }
-    get depth() { return this._goblin.depth; }
-    get height() { return this._goblin.height; }
-    get eyeHeight() { return this._goblin.eyeHeight; }
-    get mass() { return this._goblin.mass; }
-    get walkSpeed() { return this._goblin.walkSpeed; }
-    get moveSpeed() { return this._goblin.moveSpeed; }
-    get sprintSpeed() { return this._goblin.sprintSpeed; }
-    get jumpSpeed() { return this._goblin.jumpSpeed; }
-    get stepHeight() { return this._goblin.stepHeight; }
-    get stepDownDist() { return this._goblin.stepDownDist; }
-    get climbSteepSlopes() { return this._goblin.climbSteepSlopes; }
-    set climbSteepSlopes(v) { this._goblin.climbSteepSlopes = v; }
-    get slideEnabled() { return this._goblin.slideEnabled; }
-    get sliding() { return this._goblin.sliding; }
-    get userData() { return this._goblin.userData; }
-    set userData(v) { this._goblin.userData = v; }
-    get yaw() { return this._goblin.yaw; }
-    set yaw(v) { this._goblin.yaw = v; }
-    get pitch() { return this._goblin.pitch; }
-    set pitch(v) { this._goblin.pitch = v; }
-    get maxPitch() { return this._goblin.maxPitch; }
-    get standHeight() { return this._goblin.standHeight; }
-    get standEye() { return this._goblin.standEye; }
+    get grounded() { return this._backend.grounded; }
+    set grounded(v) { this._backend.grounded = v; }
+    get groundNormal() { return this._backend.groundNormal; }
+    get _onLadder() { return this._backend._onLadder; }
+    get velocityY() { return this._backend.velocityY; }
+    get crouching() { return this._backend.crouching; }
+    get scale() { return this._backend.scale; }
+    get width() { return this._backend.width; }
+    get depth() { return this._backend.depth; }
+    get height() { return this._backend.height; }
+    get eyeHeight() { return this._backend.eyeHeight; }
+    get mass() { return this._backend.mass; }
+    get walkSpeed() { return this._backend.walkSpeed; }
+    get moveSpeed() { return this._backend.moveSpeed; }
+    get sprintSpeed() { return this._backend.sprintSpeed; }
+    get jumpSpeed() { return this._backend.jumpSpeed; }
+    get stepHeight() { return this._backend.stepHeight; }
+    get stepDownDist() { return this._backend.stepDownDist; }
+    get climbSteepSlopes() { return this._backend.climbSteepSlopes; }
+    set climbSteepSlopes(v) { this._backend.climbSteepSlopes = v; }
+    get slideEnabled() { return this._backend.slideEnabled; }
+    get sliding() { return this._backend.sliding; }
+    get userData() { return this._backend.userData; }
+    set userData(v) { this._backend.userData = v; }
+    get yaw() { return this._backend.yaw; }
+    set yaw(v) { this._backend.yaw = v; }
+    get pitch() { return this._backend.pitch; }
+    set pitch(v) { this._backend.pitch = v; }
+    get maxPitch() { return this._backend.maxPitch; }
+    get standHeight() { return this._backend.standHeight; }
+    get standEye() { return this._backend.standEye; }
 
     // Feel/policy knobs — mutable at runtime on the base controller (a game may retune these live),
     // so both directions proxy through to the delegate.
-    get airControl() { return this._goblin.airControl; }
-    set airControl(v) { this._goblin.airControl = v; }
-    get friction() { return this._goblin.friction; }
-    set friction(v) { this._goblin.friction = v; }
-    get coyoteTime() { return this._goblin.coyoteTime; }
-    set coyoteTime(v) { this._goblin.coyoteTime = v; }
-    get jumpBuffer() { return this._goblin.jumpBuffer; }
-    set jumpBuffer(v) { this._goblin.jumpBuffer = v; }
-    get crouchRatio() { return this._goblin.crouchRatio; }
-    set crouchRatio(v) { this._goblin.crouchRatio = v; }
-    get crouchSpeedMult() { return this._goblin.crouchSpeedMult; }
-    set crouchSpeedMult(v) { this._goblin.crouchSpeedMult = v; }
-    get maxSlopeAngle() { return this._goblin.maxSlopeAngle; }
-    set maxSlopeAngle(v) { this._goblin.maxSlopeAngle = v; }
-    get groundStopDecel() { return this._goblin.groundStopDecel; }
-    get sprintDecay() { return this._goblin.sprintDecay; }
+    get airControl() { return this._backend.airControl; }
+    set airControl(v) { this._backend.airControl = v; }
+    get friction() { return this._backend.friction; }
+    set friction(v) { this._backend.friction = v; }
+    get coyoteTime() { return this._backend.coyoteTime; }
+    set coyoteTime(v) { this._backend.coyoteTime = v; }
+    get jumpBuffer() { return this._backend.jumpBuffer; }
+    set jumpBuffer(v) { this._backend.jumpBuffer = v; }
+    get crouchRatio() { return this._backend.crouchRatio; }
+    set crouchRatio(v) { this._backend.crouchRatio = v; }
+    get crouchSpeedMult() { return this._backend.crouchSpeedMult; }
+    set crouchSpeedMult(v) { this._backend.crouchSpeedMult = v; }
+    get maxSlopeAngle() { return this._backend.maxSlopeAngle; }
+    set maxSlopeAngle(v) { this._backend.maxSlopeAngle = v; }
+    get groundStopDecel() { return this._backend.groundStopDecel; }
+    get sprintDecay() { return this._backend.sprintDecay; }
 
-    get ladderClimbSpeed() { return this._goblin.ladderClimbSpeed; }
-    get ladderStrafeSpeed() { return this._goblin.ladderStrafeSpeed; }
-    get ladderMountReach() { return this._goblin.ladderMountReach; }
-    get ladderDismountPushSpeed() { return this._goblin.ladderDismountPushSpeed; }
+    get ladderClimbSpeed() { return this._backend.ladderClimbSpeed; }
+    get ladderStrafeSpeed() { return this._backend.ladderStrafeSpeed; }
+    get ladderMountReach() { return this._backend.ladderMountReach; }
+    get ladderDismountPushSpeed() { return this._backend.ladderDismountPushSpeed; }
 
-    get slideRequiresMoveInput() { return this._goblin.slideRequiresMoveInput; }
-    set slideRequiresMoveInput(v) { this._goblin.slideRequiresMoveInput = v; }
-    get slideMinSpeed() { return this._goblin.slideMinSpeed; }
-    get slideEndSpeed() { return this._goblin.slideEndSpeed; }
-    get slideFriction() { return this._goblin.slideFriction; }
-    get slideBoost() { return this._goblin.slideBoost; }
-    set slideBoost(v) { this._goblin.slideBoost = v; }
-    get slideControl() { return this._goblin.slideControl; }
-    set slideControl(v) { this._goblin.slideControl = v; }
-    get slideSlopeAccel() { return this._goblin.slideSlopeAccel; }
-    set slideSlopeAccel(v) { this._goblin.slideSlopeAccel = v; }
-    get slideSlopeMin() { return this._goblin.slideSlopeMin; }
-    set slideSlopeMin(v) { this._goblin.slideSlopeMin = v; }
-    get slideSlopeFriction() { return this._goblin.slideSlopeFriction; }
-    // Goblin's controller only; ActionPhysics's port has no slide-coyote window. Undefined there.
-    get slideCoyoteFrames() { return this._goblin.slideCoyoteFrames; }
-    set slideCoyoteFrames(v) { this._goblin.slideCoyoteFrames = v; }
+    get slideRequiresMoveInput() { return this._backend.slideRequiresMoveInput; }
+    set slideRequiresMoveInput(v) { this._backend.slideRequiresMoveInput = v; }
+    get slideMinSpeed() { return this._backend.slideMinSpeed; }
+    get slideEndSpeed() { return this._backend.slideEndSpeed; }
+    get slideFriction() { return this._backend.slideFriction; }
+    get slideBoost() { return this._backend.slideBoost; }
+    set slideBoost(v) { this._backend.slideBoost = v; }
+    get slideControl() { return this._backend.slideControl; }
+    set slideControl(v) { this._backend.slideControl = v; }
+    get slideSlopeAccel() { return this._backend.slideSlopeAccel; }
+    set slideSlopeAccel(v) { this._backend.slideSlopeAccel = v; }
+    get slideSlopeMin() { return this._backend.slideSlopeMin; }
+    set slideSlopeMin(v) { this._backend.slideSlopeMin = v; }
+    get slideSlopeFriction() { return this._backend.slideSlopeFriction; }
 
     /** This controller's physics-body id (the name raycasts exclude to avoid self-hits). */
-    get bodyId() { return this._goblin.bodyId; }
+    get bodyId() { return this._backend.bodyId; }
 
     /**
      * Raycast options that exclude THIS controller's own body — pass straight to ActionRaycast3D
      * so a game's own casts (weapons, line-of-sight) don't hit the shooter. The controller already
      * uses this internally for its ground/wall probes; exposing it keeps games off the backend body.
      */
-    get raycastIgnore() { return { ignoreObjects: this._goblin.raycastIgnore }; }
+    get raycastIgnore() { return { ignoreObjects: this._backend.raycastIgnore }; }
 
     /** Resize the whole character at runtime (rebuilds the collider, feet planted). */
     setScale(scale) {
-        this._goblin.setScale(scale);
+        this._backend.setScale(scale);
         this._resyncBody();
     }
 
-    // The delegate's _buildBody replaces its Goblin.RigidBody (and, via _buildGhost, its ghost body)
+    // The delegate's _buildBody replaces its backend RigidBody (and, via _buildGhost, its ghost body)
     // on crouch/scale/respawn; re-point the facades at the fresh backend bodies so callers holding
     // `this.body`/`this._ghost`/`this.object` keep reading live state instead of a stale, detached one.
     _resyncBody() {
         this._untrackFromPhysicsWorld();
-        this.body = new ActionRigidBody3D(this._goblin.body);
+        this.body = new ActionRigidBody3D(this._backend.body);
         this._resyncGhost();
         this._resyncObject();
         this._syncDebugNames();
         this._trackInPhysicsWorld();
     }
 
-    // Goblin's own raycast helper (used internally by ground/wall/ladder probes) reads a body's
+    // The backend controller's own raycast helper (used internally by ground/wall/ladder probes) reads a body's
     // identity off `.name`, which the delegate sets correctly. ActionRaycast3D (ActionEngine's own
     // raycaster, used by every weapon cast) instead reads `.debugName` — a field only
     // ActionRigidBody3D's `name` SETTER writes, which the delegate never goes through since it builds
-    // raw Goblin.RigidBody instances directly. Without this, a weapon's self-ignore list matches
+    // raw backend RigidBody instances directly. Without this, a weapon's self-ignore list matches
     // against a field that's always undefined on the player/ghost body, so nothing is ever actually
     // excluded — the shooter's own body (and ghost) becomes a normal, hittable target for their own
     // shots. Every backend body the delegate rebuilds (crouch/scale/respawn) needs this reapplied.
     _syncDebugNames() {
-        this.body.goblinBody.debugName = this.body.goblinBody.name;
-        if (this._ghost) this._ghost.goblinBody.debugName = this._ghost.goblinBody.name;
+        this.body.backendBody.debugName = this.body.backendBody.name;
+        if (this._ghost) this._ghost.backendBody.debugName = this._ghost.backendBody.name;
     }
 
-    // The delegate registers both its own body and the ghost's directly with the Goblin world
+    // The delegate registers both its own body and the ghost's directly with the backend's physics world
     // (world.addRigidBody) — physics works without this. But ActionEngine's physicsWorld ALSO keeps
     // its own `objects` Set (physicsWorld.addObject/removeObject) for consumers that enumerate the
     // scene that way, e.g. physbench rebuilding a block: `w.objects.forEach(o => w.removeObject(o))`.
     // Without tracking both handles there, a rebuilt controller's OLD ghost body never gets removed
     // from the world on a scene wipe — a real, previously-hidden bug this delegation surfaced (the
     // ghost used to ride along for free inside physicsWorld.addObject(this.object) when the ghost was
-    // its own ActionPhysicsBox3D; the Goblin delegate's ghost is a bare RigidBody the old registration
+    // its own ActionPhysicsBox3D; the backend delegate's ghost is a bare RigidBody the old registration
     // path never sees). addObject would call world.addRigidBody again (double-add) since the delegate
     // already did that, so track directly in the Set instead of going through addObject/removeObject.
     _trackInPhysicsWorld() {
@@ -422,39 +417,39 @@ class ActionFPSController3D {
         if (this._ghostObject) this.physicsWorld.objects.delete(this._ghostObject);
     }
 
-    // _ghost/_ghostObject are the same wrapped facade as body/object, over Goblin.FPSCharacterController's
+    // _ghost/_ghostObject are the same wrapped facade as body/object, over the backend FPSCharacterController's
     // push-object solver stand-in (see its _buildGhost). Exposed because tests and any consumer that
     // pokes the ghost directly (see physbench's ghost.js suite) expect ActionRigidBody3D shape here too.
     _resyncGhost() {
-        const g = this._goblin._ghost;
+        const g = this._backend._ghost;
         this._ghost = g ? new ActionRigidBody3D(g) : null;
         // .body here must be the WRAPPED facade (this._ghost), not the delegate's raw body — same
-        // reasoning as _resyncObject: a render adapter reads box dimensions via obj.body.goblinBody.
-        this._ghostObject = this._goblin._ghostObject
-            ? { body: this._ghost, isVisible: this._goblin._ghostObject.isVisible,
+        // reasoning as _resyncObject: a render adapter reads box dimensions via obj.body.backendBody.
+        this._ghostObject = this._backend._ghostObject
+            ? { body: this._ghost, isVisible: this._backend._ghostObject.isVisible,
                 setVisibility(v) { this.isVisible = v; } }
             : null;
     }
 
-    // Goblin's own `object` handle is `{body, isVisible}` with the RAW backend body (no setVisibility
-    // — nothing on the Goblin side calls it). ActionEngine's callers expect `setVisibility(v)` AND an
+    // The backend controller's own `object` handle is `{body, isVisible}` with the RAW backend body (no setVisibility
+    // — nothing on the backend side calls it). ActionEngine's callers expect `setVisibility(v)` AND an
     // ActionRigidBody3D-shaped `.body` — a browser viewer's render adapter reads box dimensions via
-    // `obj.body.goblinBody.shape`, which only exists on the wrapper, not the raw body. Reuse `this.body`
+    // `obj.body.backendBody.shape`, which only exists on the wrapper, not the raw body. Reuse `this.body`
     // (already resynced to the same fresh backend body just above) rather than the delegate's raw one.
     _resyncObject() {
-        const g = this._goblin.object;
+        const g = this._backend.object;
         const body = this.body;
         this.object = { body, isVisible: g.isVisible, setVisibility(v) { g.isVisible = v; this.isVisible = v; } };
     }
 
     // ---- Look --------------------------------------------------------------
 
-    look(deltaYaw, deltaPitch) { this._goblin.look(deltaYaw, deltaPitch); }
-    setLook(yaw, pitch) { this._goblin.setLook(yaw, pitch); }
+    look(deltaYaw, deltaPitch) { this._backend.look(deltaYaw, deltaPitch); }
+    setLook(yaw, pitch) { this._backend.setLook(yaw, pitch); }
 
     /** Full 3D look direction (includes pitch). */
     getLookDirection() {
-        const d = this._goblin.getLookDirection();
+        const d = this._backend.getLookDirection();
         return new Vector3(d.x, d.y, d.z);
     }
 
@@ -506,7 +501,7 @@ class ActionFPSController3D {
      * snaps + crouch/scale swaps) and reset it. A camera folds this into a decaying offset so it
      * eases over those discontinuities. Call once per render frame. Render-only — does not affect sim.
      */
-    consumeViewDisplacementY() { return this._goblin.consumeViewDisplacementY(); }
+    consumeViewDisplacementY() { return this._backend.consumeViewDisplacementY(); }
 
     /**
      * Peek at the pending vertical eye displacement WITHOUT consuming it. A render-side smoother
@@ -514,7 +509,7 @@ class ActionFPSController3D {
      * frame (e.g. to snap interpolation instead of sliding the eye) reads this and leaves the value
      * for the smoother. Read-only — never mutates sim or render state.
      */
-    peekViewDisplacementY() { return this._goblin.peekViewDisplacementY(); }
+    peekViewDisplacementY() { return this._backend.peekViewDisplacementY(); }
 
     /**
      * Stash this fixed tick's eye for sub-tick render interpolation. Call ONCE per REAL fixed step,
@@ -525,7 +520,7 @@ class ActionFPSController3D {
      * camera's view-displacement smoother already eases) snaps the interpolation — prev := curr — so
      * the eye doesn't smear across the discontinuity.
      */
-    captureRenderState() { this._goblin.captureRenderState(); }
+    captureRenderState() { this._backend.captureRenderState(); }
 
     /**
      * The render-only eye position: the last two captured fixed-tick eyes lerped by the sub-tick factor
@@ -534,7 +529,7 @@ class ActionFPSController3D {
      * this internally, so most games never call it directly.
      */
     renderEye(alpha) {
-        const e = this._goblin.renderEye(alpha);
+        const e = this._backend.renderEye(alpha);
         return this._springEye(e.x, e.y, e.z, alpha);
     }
 
@@ -626,8 +621,8 @@ class ActionFPSController3D {
      * (that double-counts every step until the command acks — the cause of jittery third/first-person
      * step smoothing in MP). Live ticks are unaffected.
      */
-    beginResim() { this._goblin.beginResim(); }
-    endResim() { this._goblin.endResim(); }
+    beginResim() { this._backend.beginResim(); }
+    endResim() { this._backend.endResim(); }
 
     applyToCamera(camera) {
         const eye = this.getEyePosition();
@@ -640,18 +635,18 @@ class ActionFPSController3D {
 
     /**
      * PRE-physics: set this tick's horizontal velocity (slope/wall projected) + assists. Delegates
-     * entirely to the Goblin controller; see Goblin.FPSCharacterController#beginStep for the full
+     * entirely to the backend controller; see the backend FPSCharacterController#beginStep for the full
      * mechanism (ladder/platform/slide/slope/jump).
      */
     beginStep(command, dt) {
-        this._goblin.beginStep(command, dt);
+        this._backend.beginStep(command, dt);
         this._afterDelegateCall();
     }
 
     /** POST-physics: decide grounded and clamp the feet to the ground surface, acquire platform base
-     *  velocity, sync the push ghost. See Goblin.FPSCharacterController#endStep. */
+     *  velocity, sync the push ghost. See the backend FPSCharacterController#endStep. */
     endStep(dt) {
-        this._goblin.endStep(dt);
+        this._backend.endStep(dt);
         this._afterDelegateCall();
     }
 
@@ -659,22 +654,12 @@ class ActionFPSController3D {
     // replaces the delegate's backend body — re-point the facade so callers reading `.body`/`.object`
     // this same tick see the fresh body, not one already removed from the world.
     _afterDelegateCall() {
-        if (this.body.goblinBody !== this._goblin.body) this._resyncBody();
+        if (this.body.backendBody !== this._backend.body) this._resyncBody();
     }
 
-    /** TEMP DEBUG: begin capturing per-tick movement state (see endStep). `seconds` sizes the ring
-     *  buffer (default 20s at 60Hz). Console-driven: _debugStart(20), reproduce, _debugDump().
-     *  Only present on backends that ship this ring-buffer tool (Goblin's controller); a no-op
-     *  elsewhere. */
-    _debugStart(seconds) { return this._goblin._debugStart ? this._goblin._debugStart(seconds) : undefined; }
-    /** TEMP DEBUG: label the NEXT captured tick (e.g. the start of one of your sub-tests). */
-    _debugMark(label) { return this._goblin._debugMark ? this._goblin._debugMark(label) : undefined; }
-    /** TEMP DEBUG: stop + return the captured ticks as a compact table string (markers inline). */
-    _debugDump() { return this._goblin._debugDump ? this._goblin._debugDump() : undefined; }
-
     // ---- Overridable kit hooks --------------------------------------------
-    // The base implementation IS the Goblin delegate's own — called with `this` bound to the
-    // delegate, so it runs entirely in Goblin's own field names (this.body is already the raw
+    // The base implementation IS the backend delegate's own — called with `this` bound to the
+    // delegate, so it runs entirely in the backend controller's own field names (this.body is already the raw
     // body there, this._coyoteTimer/etc. are its real private state). Bound onto the delegate at
     // construction (_bindOverridableHooks) so beginStep's internal `this._updateVertical(...)`
     // call reaches whichever version is current: a subclass override REPLACES this method on the
@@ -683,65 +668,84 @@ class ActionFPSController3D {
     // ActionEngine's naming, which the getters above already proxy to the delegate correctly.
 
     _getMoveSpeed(cmd) {
-        return PhysicsBackend.FPSCharacterController.prototype._getMoveSpeed.call(this._goblin, cmd);
+        return PhysicsBackend.FPSCharacterController.prototype._getMoveSpeed.call(this._backend, cmd);
     }
 
     /** Vertical hook. Base = grounded jump only (gravity/landing handled by the solver). A jump
      *  adds platform base velocity's Y component additively, not an overwrite — jumping off a
      *  rising platform flings the player higher than jumpSpeed alone would. */
     _updateVertical(cmd, dt) {
-        PhysicsBackend.FPSCharacterController.prototype._updateVertical.call(this._goblin, cmd, dt);
+        PhysicsBackend.FPSCharacterController.prototype._updateVertical.call(this._backend, cmd, dt);
     }
 
     /**
-     * LADDERS: a ladder is any body tagged `goblinBody.isLadder = true`. See
-     * Goblin.FPSCharacterController#_updateLadder for the full mechanism.
+     * LADDERS: a ladder is any body tagged `backendBody.isLadder = true`. See
+     * the backend FPSCharacterController#_updateLadder for the full mechanism.
      */
-    _findLadderAhead(dir) { return this._goblin._findLadderAhead(dir); }
-    _updateLadder(cmd, moveYaw, movePitch, dt) { return this._goblin._updateLadder(cmd, moveYaw, movePitch, dt); }
+    _findLadderAhead(dir) { return this._backend._findLadderAhead(dir); }
+    _updateLadder(cmd, moveYaw, movePitch, dt) { return this._backend._updateLadder(cmd, moveYaw, movePitch, dt); }
 
     // ---- Internal helpers --------------------------------------------------
 
-    _climbableSlopeAhead(start, dx, dz) { return this._goblin._climbableSlopeAhead(start, dx, dz); }
-    _probeGroundCandidates(maxSnap) { return this._goblin._probeGroundCandidates(maxSnap); }
+    _climbableSlopeAhead(start, dx, dz) { return this._backend._climbableSlopeAhead(start, dx, dz); }
+    _probeGroundCandidates(maxSnap) { return this._backend._probeGroundCandidates(maxSnap); }
     // Some backends (ActionPhysics's port) consolidated to _probeGroundCandidates only.
-    _probeGround(maxSnap) { return this._goblin._probeGround ? this._goblin._probeGround(maxSnap) : this._goblin._probeGroundCandidates(maxSnap); }
-    _collideAndSlide(vx, vz, dt) { return this._goblin._collideAndSlide(vx, vz, dt); }
-    _sweptCollideAndSlide(opts) { return this._goblin._sweptCollideAndSlide(opts); }
-    _ceilingClearanceAt(cx, cz, feetY) { return this._goblin._ceilingClearanceAt(cx, cz, feetY); }
-    _headroomGate(vx, vz, dt) { return this._goblin._headroomGate(vx, vz, dt); }
-    _probeCeiling(reachAboveFeet) { return this._goblin._probeCeiling(reachAboveFeet); }
-    _ceilingSlide(vx, vy, vz, dt) { return this._goblin._ceilingSlide(vx, vy, vz, dt); }
-    _canStand() { return this._goblin._canStand(); }
-    _setCrouch(want) { this._goblin._setCrouch(want); this._resyncBody(); }
-    _syncGhost(dt) { this._goblin._syncGhost(dt); }
-    _readGhostKnockback() { this._goblin._readGhostKnockback(); }
+    _probeGround(maxSnap) { return this._backend._probeGround ? this._backend._probeGround(maxSnap) : this._backend._probeGroundCandidates(maxSnap); }
+    _collideAndSlide(vx, vz, dt) { return this._backend._collideAndSlide(vx, vz, dt); }
+    _sweptCollideAndSlide(opts) { return this._backend._sweptCollideAndSlide(opts); }
+    _ceilingClearanceAt(cx, cz, feetY) { return this._backend._ceilingClearanceAt(cx, cz, feetY); }
+    _headroomGate(vx, vz, dt) { return this._backend._headroomGate(vx, vz, dt); }
+    _probeCeiling(reachAboveFeet) { return this._backend._probeCeiling(reachAboveFeet); }
+    _ceilingSlide(vx, vy, vz, dt) { return this._backend._ceilingSlide(vx, vy, vz, dt); }
+    _canStand() { return this._backend._canStand(); }
+    _setCrouch(want) { this._backend._setCrouch(want); this._resyncBody(); }
+    _syncGhost(dt) { this._backend._syncGhost(dt); }
+    _readGhostKnockback() { this._backend._readGhostKnockback(); }
 
     // ---- ActionSim entity interface (host-authoritative snapshots / reconciliation) ----
     // beginStep/endStep are above; getState/setState complete the duck-typed entity contract
     // {beginStep, endStep, getState, setState} the ActionSim framework drives.
 
     /** Snapshot this controller's authoritative state for the network. */
-    getState() { return this._goblin.getState(); }
+    getState() { return this._backend.getState(); }
 
     /** Apply an authoritative state (from a host snapshot). Sets position, velocity and grounded;
      *  does not touch yaw/pitch. Used for client-side reconciliation before replaying un-acked inputs. */
     setState(s) {
-        this._goblin.setState(s);
+        this._backend.setState(s);
         this._resyncBody();
     }
 
     /** Add a velocity impulse and force the character airborne (explosions / knockback / rocket-jumping). */
-    applyKnockback(vx, vy, vz) { this._goblin.applyKnockback(vx, vy, vz); }
+    applyKnockback(vx, vy, vz) { this._backend.applyKnockback(vx, vy, vz); }
 
     // ---- Lifecycle ---------------------------------------------------------
 
     setPosition(pos) {
-        this._goblin.setPosition({ x: pos.x, y: pos.y, z: pos.z });
+        this._backend.setPosition({ x: pos.x, y: pos.y, z: pos.z });
     }
 
     destroy() {
         this._untrackFromPhysicsWorld();
-        this._goblin.destroy();
+        this._backend.destroy();
+    }
+
+    /**
+     * Take this character's bodies (its body and the push ghost) out of the physics world, or put them
+     * back. Out of the world they are fully non-solid to every sweep, probe and raycast: used for dead
+     * players (see ActionFPSCombat's `dead`), who must not block or be stood on.
+     */
+    removeBodiesFromWorld() {
+        const b = this._backend, world = b && b.world;
+        if (!world) return;
+        world.removeRigidBody(b.body);
+        if (b._ghost) world.removeRigidBody(b._ghost);
+    }
+
+    addBodiesToWorld() {
+        const b = this._backend, world = b && b.world;
+        if (!world) return;
+        world.addRigidBody(b.body);
+        if (b._ghost) world.addRigidBody(b._ghost);
     }
 }

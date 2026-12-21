@@ -49,7 +49,7 @@ class ActionFPSCombat {
     /**
      * `dead` is a property (not a plain field) so every transition point — offline death/respawn,
      * or a host-authoritative FPSPlayerEntity write (fpscombat.js's _applyDamage/_updateRespawns) —
-     * pulls this character's real body+ghost out of ITS OWN Goblin world on death and re-adds them
+     * pulls this character's real body+ghost out of ITS OWN physics world on death and re-adds them
      * on respawn, from one choke point. A dead player must not block or be stood on: removing the
      * bodies from the world (world.removeRigidBody / addRigidBody — the same primitives destroy()
      * already uses) is what makes them fully non-solid to every sweep/probe/raycast that world runs,
@@ -62,16 +62,8 @@ class ActionFPSCombat {
         v = !!v;
         if (v === this._dead) return;
         this._dead = v;
-        const goblin = this.controller._goblin;
-        const world = goblin && goblin.world;
-        if (!world) return;
-        if (v) {
-            world.removeRigidBody(goblin.body);
-            if (goblin._ghost) world.removeRigidBody(goblin._ghost);
-        } else {
-            world.addRigidBody(goblin.body);
-            if (goblin._ghost) world.addRigidBody(goblin._ghost);
-        }
+        if (v) this.controller.removeBodiesFromWorld();
+        else this.controller.addBodiesToWorld();
     }
 
     /**

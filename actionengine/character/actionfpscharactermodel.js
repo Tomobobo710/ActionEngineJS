@@ -558,7 +558,7 @@ class ActionFPSCharacterModel {
         // `cylH` is the CYLINDER SECTION height, excluding the hemisphere caps — that's the natural way
         // to describe a limb, and it's what the hit volume wants (`half` = centre to each segment end,
         // the same thing CS:GO stores as bbmin/bbmax when flCapsuleRadius > 0). ActionPhysicsCapsule3D
-        // and Goblin want the TOTAL height instead, and Goblin enforces total > 2*radius, so the caps
+        // and the physics backend want the TOTAL height instead, and the backend enforces total >= 2*radius, so the caps
         // are added back here.
         const capsule = (r, cylH, c) =>
             tag(new ActionPhysicsCapsule3D(r, cylH + 2 * r, 0, V(0, 0, 0), c),
