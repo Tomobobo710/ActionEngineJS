@@ -28,6 +28,7 @@ class ObjectRenderer3D {
         this.gl = gl;
         this.programManager = programManager;
         this.lightManager = lightManager;
+        this.materialTable = new MaterialTable(gl);   // every Material drawn: one row each (rendering/material.js)
 
         this.indexType = this.gl.UNSIGNED_INT;
 
@@ -119,12 +120,12 @@ class ObjectRenderer3D {
 
         // AUTO-REGISTER: First time we see this meshId, bake it to GPU
         if (!this._meshLibrary.has(meshId)) {
-            this.registerStaticMesh(meshId, triangles, object.isStatic);
+            this.registerStaticMesh(meshId, triangles, object.isStatic, object._textureSet || null);
         } else {
             // Check if triangle reference changed (handles geometry swaps like bomb detonation)
             const lastTriangles = this._lastTriangles.get(meshId);
             if (lastTriangles !== triangles) {
-                this.updateStaticMesh(meshId, triangles);
+                this.updateStaticMesh(meshId, triangles, object._textureSet || null);
                 this._lastTriangles.set(meshId, triangles);
             }
         }
@@ -159,11 +160,11 @@ class ObjectRenderer3D {
         const meshId = this.getMeshIdForTriangles(triangles, object._stableMeshId);
         if (!meshId) return;
         if (!this._meshLibrary.has(meshId)) {
-            this.registerStaticMesh(meshId, triangles, object.isStatic);
+            this.registerStaticMesh(meshId, triangles, object.isStatic, object._textureSet || null);
         } else {
             const lastTriangles = this._lastTriangles.get(meshId);
             if (lastTriangles !== triangles) {
-                this.updateStaticMesh(meshId, triangles);
+                this.updateStaticMesh(meshId, triangles, object._textureSet || null);
                 this._lastTriangles.set(meshId, triangles);
             }
         }
@@ -172,24 +173,32 @@ class ObjectRenderer3D {
     /**
      * Register a mesh with the renderer for persistent GPU storage.
      */
-    registerStaticMesh(meshId, triangles, isStatic = true) {
-        if (this._meshLibrary.has(meshId)) return;
-
-        const gl = this.gl;
-        const count = triangles.length;
-        const usage = isStatic ? gl.STATIC_DRAW : gl.DYNAMIC_DRAW;
-
+    /**
+     * One vertex record per triangle corner, for registerStaticMesh / updateStaticMesh. Each triangle's look reaches
+     * the GPU as ONE material id (Material.of + this.materialTable): its row holds the texture layers and surface
+     * numbers the shader reads.
+     */
+    _fillMesh(triangles, textureSet) {
+        // A double-sided triangle is uploaded twice: as drawn, and mirrored (reversed winding, flipped normals) so its
+        // back is a real front face. Culling, shadows, instancing and the see-through pass then need nothing special.
+        const table = this.materialTable;
+        const recTri = [], recMat = [], recFlip = [];
+        for (let i = 0; i < triangles.length; i++) {
+            const mat = Material.of(triangles[i], textureSet);
+            recTri.push(triangles[i]); recMat.push(mat); recFlip.push(false);
+            if (mat.doubleSided) { recTri.push(triangles[i]); recMat.push(mat); recFlip.push(true); }
+        }
+        const count = recTri.length;
         const positions = new Float32Array(count * 9);
         const normals = new Float32Array(count * 9);
-        const tangents = new Float32Array(count * 9);
+        const tangents = new Float32Array(count * 12);   // xyz + handedness (w): bitangent = cross(normal, tangent) * w
         const colors = new Float32Array(count * 9);
         const alphas = new Float32Array(count * 3);
         const uvs = new Float32Array(count * 6);
-        const textureIndices = new Float32Array(count * 3);
-        const useTextureFlags = new Float32Array(count * 3);
-        const normalMapIndices = new Float32Array(count * 3);
-        const metallicRoughnessMapIndices = new Float32Array(count * 3);
-        const emissiveMapIndices = new Float32Array(count * 3);
+        const uvs1 = new Float32Array(count * 6);         // second UV set (triangle.uvs1); a copy of the first when absent
+        const materials = new Float32Array(count * 3);
+        const boneIndices = new Int32Array(count * 12);   // 4 per vertex; zero weights skip skinning in the shader
+        const boneWeights = new Float32Array(count * 12);
 
         // Game-defined custom attributes (CustomAttributeRegistry) - one Float32Array per registered
         // name, filled from triangle.custom[name] (or that attribute's default). Empty object/loop
@@ -198,12 +207,15 @@ class ObjectRenderer3D {
         const customArrays = {};
         for (const name of customNames) customArrays[name] = new Float32Array(count * 3);
 
-        let meshHasTextures = false;
+        let hasTextures = false;
+        const materialSet = new Set();
         const opaqueIndices = [];
         const transparentIndices = [];
+        const ORDER = [0, 1, 2], MIRROR = [0, 2, 1];
 
         for (let i = 0; i < count; i++) {
-            const triangle = triangles[i];
+            const triangle = recTri[i];
+            const flip = recFlip[i], ord = flip ? MIRROR : ORDER, sgn = flip ? -1 : 1;
             const base = i * 9;
             const baseInd = i * 3;
             const baseUV = i * 6;
@@ -217,36 +229,38 @@ class ObjectRenderer3D {
             const perVertexColor = triangle.vertexColors; // optional [{r,g,b}]x3 override per corner
 
             for (let v = 0; v < 3; v++) {
-                const vert = triangle.vertices[v];
+                const c = ord[v];
+                const vert = triangle.vertices[c];
                 const off = base + v * 3;
                 positions[off] = vert.x;
                 positions[off + 1] = vert.y;
                 positions[off + 2] = vert.z;
 
-                // Upload smooth vertex normal (averaged across all triangles sharing this position)
+                // smooth vertex normal when the triangle has them, else the face normal
                 const vertexNormal =
-                    triangle.vertexNormals && triangle.vertexNormals[v] ? triangle.vertexNormals[v] : triangle.normal;
-                normals[off] = vertexNormal.x;
-                normals[off + 1] = vertexNormal.y;
-                normals[off + 2] = vertexNormal.z;
+                    triangle.vertexNormals && triangle.vertexNormals[c] ? triangle.vertexNormals[c] : triangle.normal;
+                normals[off] = sgn * vertexNormal.x;
+                normals[off + 1] = sgn * vertexNormal.y;
+                normals[off + 2] = sgn * vertexNormal.z;
 
-                // Store tangent if available (for normal mapping)
-                if (triangle.tangents && triangle.tangents[v]) {
-                    const tang = triangle.tangents[v];
-                    tangents[off] = tang.x;
-                    tangents[off + 1] = tang.y;
-                    tangents[off + 2] = tang.z;
+                const t4 = (i * 3 + v) * 4;
+                if (triangle.tangents && triangle.tangents[c]) {
+                    const tang = triangle.tangents[c];
+                    tangents[t4] = tang.x;
+                    tangents[t4 + 1] = tang.y;
+                    tangents[t4 + 2] = tang.z;
+                    tangents[t4 + 3] = (tang.w === undefined ? 1 : tang.w) * sgn;   // a mirrored back face keeps its bitangent
                 } else {
-                    // Default tangent if not available
-                    tangents[off] = 1;
-                    tangents[off + 1] = 0;
-                    tangents[off + 2] = 0;
+                    tangents[t4] = 1;
+                    tangents[t4 + 1] = 0;
+                    tangents[t4 + 2] = 0;
+                    tangents[t4 + 3] = sgn;
                 }
 
-                if (perVertexColor && perVertexColor[v]) {
-                    colors[off] = perVertexColor[v].r;
-                    colors[off + 1] = perVertexColor[v].g;
-                    colors[off + 2] = perVertexColor[v].b;
+                if (perVertexColor && perVertexColor[c]) {
+                    colors[off] = perVertexColor[c].r;
+                    colors[off + 1] = perVertexColor[c].g;
+                    colors[off + 2] = perVertexColor[c].b;
                 } else {
                     colors[off] = r;
                     colors[off + 1] = g;
@@ -256,23 +270,17 @@ class ObjectRenderer3D {
                 alphas[baseInd + v] = triAlpha;
             }
 
-            const shouldUseTexture = (triangle.material && triangle.material.useTexture) || triangle.texture;
-            let textureIndex = 0;
-            let useTextureValue = 0;
+            const mat = recMat[i];
+            const matId = table.idOf(mat);
+            materialSet.add(mat);
+            if (mat.textureIndex >= 0) hasTextures = true;
 
-            if (shouldUseTexture) {
-                meshHasTextures = true;
-                useTextureValue = 1;
-                if (triangle.material && triangle.material.useTexture && triangle.material.textureIndex >= 0) {
-                    textureIndex = triangle.material.textureIndex;
-                }
-            }
-
-            let uvsToUse = triangle.uvs || (triangle.material ? triangle.material.texCoords : null);
+            const uvsToUse = triangle.uvs || (triangle.material ? triangle.material.texCoords : null);
             if (uvsToUse) {
                 for (let j = 0; j < 3; j++) {
-                    uvs[baseUV + j * 2] = uvsToUse[j].u || uvsToUse[j].x || 0;
-                    uvs[baseUV + j * 2 + 1] = uvsToUse[j].v || uvsToUse[j].y || 0;
+                    const uv = uvsToUse[ord[j]];
+                    uvs[baseUV + j * 2] = uv.u || uv.x || 0;
+                    uvs[baseUV + j * 2 + 1] = uv.v || uv.y || 0;
                 }
             } else {
                 uvs[baseUV] = 0;
@@ -282,23 +290,16 @@ class ObjectRenderer3D {
                 uvs[baseUV + 4] = 0.5;
                 uvs[baseUV + 5] = 1;
             }
+            if (triangle.uvs1) {
+                for (let j = 0; j < 3; j++) {
+                    const uv = triangle.uvs1[ord[j]];
+                    uvs1[baseUV + j * 2] = uv.u || uv.x || 0;
+                    uvs1[baseUV + j * 2 + 1] = uv.v || uv.y || 0;
+                }
+            } else for (let j = 0; j < 6; j++) uvs1[baseUV + j] = uvs[baseUV + j];
 
             for (let j = 0; j < 3; j++) {
-                textureIndices[baseInd + j] = textureIndex;
-                useTextureFlags[baseInd + j] = useTextureValue;
-
-                // Store material texture map indices
-                normalMapIndices[baseInd + j] =
-                    triangle.material && triangle.material.normalMapIndex >= 0 ? triangle.material.normalMapIndex : -1;
-                metallicRoughnessMapIndices[baseInd + j] =
-                    triangle.material && triangle.material.metallicRoughnessMapIndex >= 0
-                        ? triangle.material.metallicRoughnessMapIndex
-                        : -1;
-                emissiveMapIndices[baseInd + j] =
-                    triangle.material && triangle.material.emissiveMapIndex >= 0
-                        ? triangle.material.emissiveMapIndex
-                        : -1;
-
+                materials[baseInd + j] = matId;
                 for (const name of customNames) {
                     const def = CustomAttributeRegistry.get(name);
                     const v = triangle.custom && triangle.custom[name] !== undefined
@@ -307,50 +308,40 @@ class ObjectRenderer3D {
                 }
             }
 
-            // Separate into opaque and transparent triangle indices
-            // Treat alpha == 1.0 as opaque, all other values (including 0) as transparent
-            // This ensures every triangle gets indexed (no orphaned geometry)
-            if (triAlpha < 1.0) {
-                transparentIndices.push(baseInd, baseInd + 1, baseInd + 2);
-            } else {
-                opaqueIndices.push(baseInd, baseInd + 1, baseInd + 2);
-            }
-        }
-
-        // Extract bone data - ALL meshes need this (shader always expects it)
-        const boneIndices = new Int32Array(count * 12); // 4 indices per vertex, 3 vertices per triangle
-        const boneWeights = new Float32Array(count * 12); // 4 weights per vertex, 3 vertices per triangle
-        // (bone arrays are filled by the loop below, then the optional merge pass compacts them)
-
-        for (let i = 0; i < count; i++) {
-            const triangle = triangles[i];
-            const baseInd = i * 12;
-
-            for (let v = 0; v < 3; v++) {
-                const vertexOffset = v * 4;
-
-                if (triangle.jointData && triangle.jointData[v]) {
-                    // Skeletal mesh - use actual bone data
-                    const joints = triangle.jointData[v];
-                    const weights = triangle.weightData[v];
-
+            if (triangle.jointData) {
+                for (let v = 0; v < 3; v++) {
+                    const joints = triangle.jointData[ord[v]], weights = triangle.weightData && triangle.weightData[ord[v]];
+                    if (!joints) continue;
                     for (let j = 0; j < 4; j++) {
-                        boneIndices[baseInd + vertexOffset + j] = joints[j] || 0;
-                        boneWeights[baseInd + vertexOffset + j] = weights[j] || 0;
+                        boneIndices[i * 12 + v * 4 + j] = joints[j] || 0;
+                        boneWeights[i * 12 + v * 4 + j] = (weights && weights[j]) || 0;
                     }
-                } else {
-                    // Non-skeletal mesh - zero weights skips skinning in shader
-                    boneIndices[baseInd + vertexOffset] = 0;
-                    boneIndices[baseInd + vertexOffset + 1] = 0;
-                    boneIndices[baseInd + vertexOffset + 2] = 0;
-                    boneIndices[baseInd + vertexOffset + 3] = 0;
-                    boneWeights[baseInd + vertexOffset] = 0;
-                    boneWeights[baseInd + vertexOffset + 1] = 0;
-                    boneWeights[baseInd + vertexOffset + 2] = 0;
-                    boneWeights[baseInd + vertexOffset + 3] = 0;
                 }
             }
+
+            // Opaque and see-through triangles are indexed apart. See-through: alpha mode BLEND, or a triangle alpha below 1
+            // (0 included) unless the mode is MASK or OPAQUE, which never blend.
+            const mode = mat.alphaMode;
+            const seeThrough = mode === "BLEND" || (triAlpha < 1.0 && mode !== "MASK" && mode !== "OPAQUE");
+            if (seeThrough) transparentIndices.push(baseInd, baseInd + 1, baseInd + 2);
+            else opaqueIndices.push(baseInd, baseInd + 1, baseInd + 2);
         }
+
+        return { count, positions, normals, tangents, colors, alphas, uvs, uvs1, materials, boneIndices, boneWeights,
+                 customNames, customArrays, opaqueIndices, transparentIndices, hasTextures, materialList: [...materialSet] };
+    }
+
+    registerStaticMesh(meshId, triangles, isStatic = true, textureSet = null) {
+        if (this._meshLibrary.has(meshId)) return;
+
+        const gl = this.gl;
+        const usage = isStatic ? gl.STATIC_DRAW : gl.DYNAMIC_DRAW;
+
+        const F = this._fillMesh(triangles, textureSet);
+        const count = F.count;           // triangles uploaded: double-sided ones count twice
+        const { positions, normals, tangents, colors, alphas, uvs, uvs1, materials, boneIndices, boneWeights,
+                customNames, customArrays, opaqueIndices, transparentIndices } = F;
+        const meshHasTextures = F.hasTextures;
 
         // ---------------------------------------------------------------------------------------
         // OPTIONAL VERTEX MERGE (ObjectRenderer3D.MERGE_VERTICES, default off).
@@ -390,11 +381,10 @@ class ObjectRenderer3D {
                 const key =
                     q(positions[p3]) + "," + q(positions[p3 + 1]) + "," + q(positions[p3 + 2]) + "|" +
                     q(normals[p3]) + "," + q(normals[p3 + 1]) + "," + q(normals[p3 + 2]) + "|" +
-                    q(tangents[p3]) + "," + q(tangents[p3 + 1]) + "," + q(tangents[p3 + 2]) + "|" +
+                    q(tangents[p4]) + "," + q(tangents[p4 + 1]) + "," + q(tangents[p4 + 2]) + "," + tangents[p4 + 3] + "|" +
                     q(colors[p3]) + "," + q(colors[p3 + 1]) + "," + q(colors[p3 + 2]) + "|" +
-                    alphas[v] + "|" + q(uvs[p2]) + "," + q(uvs[p2 + 1]) + "|" +
-                    textureIndices[v] + "," + useTextureFlags[v] + "," + normalMapIndices[v] + "," +
-                    metallicRoughnessMapIndices[v] + "," + emissiveMapIndices[v] + "|" +
+                    alphas[v] + "|" + q(uvs[p2]) + "," + q(uvs[p2 + 1]) + "," + q(uvs1[p2]) + "," + q(uvs1[p2 + 1]) + "|" +
+                    materials[v] + "|" +
                     boneIndices[p4] + "," + boneIndices[p4 + 1] + "," + boneIndices[p4 + 2] + "," + boneIndices[p4 + 3] + "|" +
                     boneWeights[p4] + "," + boneWeights[p4 + 1] + "," + boneWeights[p4 + 2] + "," + boneWeights[p4 + 3] +
                     (customNames.length ? "|" + customNames.map((n) => customArrays[n][v]).join(",") : "");
@@ -406,15 +396,12 @@ class ObjectRenderer3D {
                     const d3 = slot * 3, d2 = slot * 2, d4 = slot * 4;
                     positions[d3] = positions[p3]; positions[d3 + 1] = positions[p3 + 1]; positions[d3 + 2] = positions[p3 + 2];
                     normals[d3] = normals[p3]; normals[d3 + 1] = normals[p3 + 1]; normals[d3 + 2] = normals[p3 + 2];
-                    tangents[d3] = tangents[p3]; tangents[d3 + 1] = tangents[p3 + 1]; tangents[d3 + 2] = tangents[p3 + 2];
+                    tangents[d4] = tangents[p4]; tangents[d4 + 1] = tangents[p4 + 1]; tangents[d4 + 2] = tangents[p4 + 2]; tangents[d4 + 3] = tangents[p4 + 3];
                     colors[d3] = colors[p3]; colors[d3 + 1] = colors[p3 + 1]; colors[d3 + 2] = colors[p3 + 2];
                     alphas[slot] = alphas[v];
                     uvs[d2] = uvs[p2]; uvs[d2 + 1] = uvs[p2 + 1];
-                    textureIndices[slot] = textureIndices[v];
-                    useTextureFlags[slot] = useTextureFlags[v];
-                    normalMapIndices[slot] = normalMapIndices[v];
-                    metallicRoughnessMapIndices[slot] = metallicRoughnessMapIndices[v];
-                    emissiveMapIndices[slot] = emissiveMapIndices[v];
+                    uvs1[d2] = uvs1[p2]; uvs1[d2 + 1] = uvs1[p2 + 1];
+                    materials[slot] = materials[v];
                     for (let j = 0; j < 4; j++) {
                         boneIndices[d4 + j] = boneIndices[p4 + j];
                         boneWeights[d4 + j] = boneWeights[p4 + j];
@@ -441,11 +428,8 @@ class ObjectRenderer3D {
                 color: gl.createBuffer(),
                 alpha: gl.createBuffer(),
                 uv: gl.createBuffer(),
-                textureIndex: gl.createBuffer(),
-                useTexture: gl.createBuffer(),
-                normalMapIndex: gl.createBuffer(),
-                metallicRoughnessMapIndex: gl.createBuffer(),
-                emissiveMapIndex: gl.createBuffer(),
+                uv1: gl.createBuffer(),
+                material: gl.createBuffer(),
                 boneIndices: gl.createBuffer(),
                 boneWeights: gl.createBuffer(),
                 indices: gl.createBuffer(),
@@ -460,6 +444,7 @@ class ObjectRenderer3D {
             vertexCount: vertexCount,
             mergedFrom: mergedFrom,
             hasTextures: meshHasTextures,
+            materialList: F.materialList,     // every Material this mesh draws with (cutout check for the shadow pass)
             opaqueIndices: opaqueIndices,
             transparentIndices: transparentIndices,
             opaqueCount: opaqueIndices.length,
@@ -474,15 +459,12 @@ class ObjectRenderer3D {
 
         upload(mesh.buffers.position, sub(positions, 3));
         upload(mesh.buffers.normal, sub(normals, 3));
-        upload(mesh.buffers.tangent, sub(tangents, 3));
+        upload(mesh.buffers.tangent, sub(tangents, 4));
         upload(mesh.buffers.color, sub(colors, 3));
         upload(mesh.buffers.alpha, sub(alphas, 1));
         upload(mesh.buffers.uv, sub(uvs, 2));
-        upload(mesh.buffers.textureIndex, sub(textureIndices, 1));
-        upload(mesh.buffers.useTexture, sub(useTextureFlags, 1));
-        upload(mesh.buffers.normalMapIndex, sub(normalMapIndices, 1));
-        upload(mesh.buffers.metallicRoughnessMapIndex, sub(metallicRoughnessMapIndices, 1));
-        upload(mesh.buffers.emissiveMapIndex, sub(emissiveMapIndices, 1));
+        upload(mesh.buffers.uv1, sub(uvs1, 2));
+        upload(mesh.buffers.material, sub(materials, 1));
         upload(mesh.buffers.boneIndices, sub(boneIndices, 4));
         upload(mesh.buffers.boneWeights, sub(boneWeights, 4));
         for (const name of customNames) upload(mesh.buffers.custom[name], sub(customArrays[name], 1));
@@ -531,15 +513,12 @@ class ObjectRenderer3D {
 
         bindAttr(mesh.buffers.position, locs.position, 3, gl.FLOAT, false);
         bindAttr(mesh.buffers.normal, locs.normal, 3, gl.FLOAT, false);
-        bindAttr(mesh.buffers.tangent, locs.tangent, 3, gl.FLOAT, false);
+        bindAttr(mesh.buffers.tangent, locs.tangent, 4, gl.FLOAT, false);
         bindAttr(mesh.buffers.color, locs.color, 3, gl.FLOAT, false);
         bindAttr(mesh.buffers.alpha, locs.alpha, 1, gl.FLOAT, false);
         bindAttr(mesh.buffers.uv, locs.texCoord, 2, gl.FLOAT, false);
-        bindAttr(mesh.buffers.textureIndex, locs.textureIndex, 1, gl.FLOAT, false);
-        bindAttr(mesh.buffers.useTexture, locs.useTexture, 1, gl.FLOAT, false);
-        bindAttr(mesh.buffers.normalMapIndex, locs.normalMapIndex, 1, gl.FLOAT, false);
-        bindAttr(mesh.buffers.metallicRoughnessMapIndex, locs.metallicRoughnessMapIndex, 1, gl.FLOAT, false);
-        bindAttr(mesh.buffers.emissiveMapIndex, locs.emissiveMapIndex, 1, gl.FLOAT, false);
+        if (mesh.buffers.uv1) bindAttr(mesh.buffers.uv1, locs.texCoord1, 2, gl.FLOAT, false);
+        bindAttr(mesh.buffers.material, locs.material, 1, gl.FLOAT, false);
         bindAttr(mesh.buffers.boneIndices, locs.boneIndices, 4, gl.INT, false);
         bindAttr(mesh.buffers.boneWeights, locs.boneWeights, 4, gl.FLOAT, false);
 
@@ -598,6 +577,23 @@ class ObjectRenderer3D {
             gl.enableVertexAttribArray(shadowLocs.boneWeights);
         }
 
+        // UVs and material id, for cutout materials (the shadow shader reads them only when uMasked is set)
+        if (shadowLocs.maskUV !== -1 && shadowLocs.maskUV != null) {
+            gl.bindBuffer(gl.ARRAY_BUFFER, mesh.buffers.uv);
+            gl.vertexAttribPointer(shadowLocs.maskUV, 2, gl.FLOAT, false, 0, 0);
+            gl.enableVertexAttribArray(shadowLocs.maskUV);
+        }
+        if (shadowLocs.maskUV1 !== -1 && shadowLocs.maskUV1 != null && mesh.buffers.uv1) {
+            gl.bindBuffer(gl.ARRAY_BUFFER, mesh.buffers.uv1);
+            gl.vertexAttribPointer(shadowLocs.maskUV1, 2, gl.FLOAT, false, 0, 0);
+            gl.enableVertexAttribArray(shadowLocs.maskUV1);
+        }
+        if (shadowLocs.maskMaterial !== -1 && shadowLocs.maskMaterial != null) {
+            gl.bindBuffer(gl.ARRAY_BUFFER, mesh.buffers.material);
+            gl.vertexAttribPointer(shadowLocs.maskMaterial, 1, gl.FLOAT, false, 0, 0);
+            gl.enableVertexAttribArray(shadowLocs.maskMaterial);
+        }
+
         // Index buffer
         gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, mesh.buffers.indices);
 
@@ -607,9 +603,24 @@ class ObjectRenderer3D {
     }
 
     /**
+     * Shadow passes: before drawing a mesh, say whether it has cutout (alpha MASK) materials, and if so bind what the
+     * shadow shader needs to cut the holes: the MaterialTable and the drawing object's texture array.
+     */
+    bindShadowMask(mesh, textureSet, shadowLocs, program) {
+        if (shadowLocs.masked == null) return;
+        const on = !!(textureSet && textureSet.textureArray && mesh.materialList && mesh.materialList.some((m) => m.alphaMode === "MASK"));
+        this.gl.uniform1i(shadowLocs.masked, on ? 1 : 0);
+        if (!on) return;
+        this.materialTable.sync();
+        const gsm = this.renderer.glStateManager;
+        gsm.bindTextureWithUniform("materialProperties", this.materialTable.texture, "TEXTURE_2D", program, "uMaterialPropertiesTexture");
+        gsm.bindTextureWithUniform("textureArray", textureSet.textureArray, "TEXTURE_2D_ARRAY", program, "uTextureArray");
+    }
+
+    /**
      * Update an existing mesh's vertex data (Dynamic Path)
      */
-    updateStaticMesh(meshId, triangles) {
+    updateStaticMesh(meshId, triangles, textureSet = null) {
         const mesh = this._meshLibrary.get(meshId);
         if (!mesh) return;
 
@@ -626,127 +637,14 @@ class ObjectRenderer3D {
             for (const v of mesh.vaos.values()) gl.deleteVertexArray(v);
             for (const v of mesh.shadowVaos.values()) gl.deleteVertexArray(v);
             this._meshLibrary.delete(meshId);
-            this.registerStaticMesh(meshId, triangles, false);
+            this.registerStaticMesh(meshId, triangles, false, textureSet);
             return;
         }
 
-        const positions = new Float32Array(count * 9);
-        const normals = new Float32Array(count * 9);
-        const tangents = new Float32Array(count * 9);
-        const colors = new Float32Array(count * 9);
-        const alphas = new Float32Array(count * 3);
-        const uvs = new Float32Array(count * 6);
-        const textureIndices = new Float32Array(count * 3);
-        const useTextureFlags = new Float32Array(count * 3);
-        const normalMapIndices = new Float32Array(count * 3);
-        const metallicRoughnessMapIndices = new Float32Array(count * 3);
-        const emissiveMapIndices = new Float32Array(count * 3);
-        const customNames = CustomAttributeRegistry.names();
-        const customArrays = {};
-        for (const name of customNames) customArrays[name] = new Float32Array(count * 3);
-        const opaqueIndices = [];
-        const transparentIndices = [];
-
-        for (let i = 0; i < count; i++) {
-            const triangle = triangles[i];
-            const base = i * 9;
-            const baseInd = i * 3;
-            const baseUV = i * 6;
-
-            const colorString = triangle.color || "#FFFFFF";
-            const hexColor = parseInt(colorString.substring(1), 16);
-            const r = ((hexColor >> 16) & 255) / 255;
-            const g = ((hexColor >> 8) & 255) / 255;
-            const b = (hexColor & 255) / 255;
-            const perVertexColor = triangle.vertexColors; // see registerStaticMesh()
-
-            const triNormal = triangle.normal;
-            const triAlpha = triangle.alpha !== undefined ? triangle.alpha : 1.0;
-
-            for (let v = 0; v < 3; v++) {
-                const vert = triangle.vertices[v];
-                const off = base + v * 3;
-                positions[off] = vert.x;
-                positions[off + 1] = vert.y;
-                positions[off + 2] = vert.z;
-
-                normals[off] = triNormal.x;
-                normals[off + 1] = triNormal.y;
-                normals[off + 2] = triNormal.z;
-
-                // Store tangent if available (for normal mapping)
-                if (triangle.tangents && triangle.tangents[v]) {
-                    const tang = triangle.tangents[v];
-                    tangents[off] = tang.x;
-                    tangents[off + 1] = tang.y;
-                    tangents[off + 2] = tang.z;
-                } else {
-                    // Default tangent if not available
-                    tangents[off] = 1;
-                    tangents[off + 1] = 0;
-                    tangents[off + 2] = 0;
-                }
-
-                if (perVertexColor && perVertexColor[v]) {
-                    colors[off] = perVertexColor[v].r;
-                    colors[off + 1] = perVertexColor[v].g;
-                    colors[off + 2] = perVertexColor[v].b;
-                } else {
-                    colors[off] = r;
-                    colors[off + 1] = g;
-                    colors[off + 2] = b;
-                }
-                alphas[baseInd + v] = triAlpha;
-            }
-
-            const shouldUseTexture = (triangle.material && triangle.material.useTexture) || triangle.texture;
-            let textureIndex = 0;
-            if (shouldUseTexture) {
-                if (triangle.material && triangle.material.useTexture && triangle.material.textureIndex >= 0) {
-                    textureIndex = triangle.material.textureIndex;
-                }
-            }
-
-            let uvsToUse = triangle.uvs || (triangle.material ? triangle.material.texCoords : null);
-            if (uvsToUse) {
-                for (let j = 0; j < 3; j++) {
-                    uvs[baseUV + j * 2] = uvsToUse[j].u || uvsToUse[j].x || 0;
-                    uvs[baseUV + j * 2 + 1] = uvsToUse[j].v || uvsToUse[j].y || 0;
-                }
-            }
-
-            for (let j = 0; j < 3; j++) {
-                textureIndices[baseInd + j] = textureIndex;
-                useTextureFlags[baseInd + j] = shouldUseTexture ? 1 : 0;
-
-                // Store material texture map indices
-                normalMapIndices[baseInd + j] =
-                    triangle.material && triangle.material.normalMapIndex >= 0 ? triangle.material.normalMapIndex : -1;
-                metallicRoughnessMapIndices[baseInd + j] =
-                    triangle.material && triangle.material.metallicRoughnessMapIndex >= 0
-                        ? triangle.material.metallicRoughnessMapIndex
-                        : -1;
-                emissiveMapIndices[baseInd + j] =
-                    triangle.material && triangle.material.emissiveMapIndex >= 0
-                        ? triangle.material.emissiveMapIndex
-                        : -1;
-
-                for (const name of customNames) {
-                    const def = CustomAttributeRegistry.get(name);
-                    const v = triangle.custom && triangle.custom[name] !== undefined
-                        ? triangle.custom[name] : def.defaultValue;
-                    customArrays[name][baseInd + j] = v;
-                }
-            }
-
-            // Separate into opaque and transparent triangle indices
-            // Skip fully transparent triangles (alpha = 0) as they are invisible
-            if (triAlpha < 1.0 && triAlpha > 0.0) {
-                transparentIndices.push(baseInd, baseInd + 1, baseInd + 2);
-            } else if (triAlpha > 0.0) {
-                opaqueIndices.push(baseInd, baseInd + 1, baseInd + 2);
-            }
-        }
+        const F = this._fillMesh(triangles, textureSet);
+        const { positions, normals, tangents, colors, alphas, uvs, uvs1, materials, boneIndices, boneWeights,
+                customNames, customArrays, opaqueIndices, transparentIndices } = F;
+        mesh.materialList = F.materialList;
 
         // Update mesh transparency tracking
         mesh.opaqueIndices = opaqueIndices;
@@ -765,11 +663,10 @@ class ObjectRenderer3D {
         update(mesh.buffers.color, colors);
         update(mesh.buffers.alpha, alphas);
         update(mesh.buffers.uv, uvs);
-        update(mesh.buffers.textureIndex, textureIndices);
-        update(mesh.buffers.useTexture, useTextureFlags);
-        update(mesh.buffers.normalMapIndex, normalMapIndices);
-        update(mesh.buffers.metallicRoughnessMapIndex, metallicRoughnessMapIndices);
-        update(mesh.buffers.emissiveMapIndex, emissiveMapIndices);
+        if (mesh.buffers.uv1) update(mesh.buffers.uv1, uvs1);
+        update(mesh.buffers.material, materials);
+        update(mesh.buffers.boneIndices, boneIndices);
+        update(mesh.buffers.boneWeights, boneWeights);
         if (mesh.buffers.custom) {
             for (const name of customNames) {
                 if (mesh.buffers.custom[name]) update(mesh.buffers.custom[name], customArrays[name]);
@@ -826,7 +723,6 @@ class ObjectRenderer3D {
 
         // Other passes (shadow maps, lights) rebind texture units between our passes, so the "already bound" memory of
         // setupObjectShader starts empty for each pass.
-        this._boundMaterialTex = null;
         this._boundTextureArray = null;
 
         this._setFrameConstantUniforms(locs, prog, camera);
@@ -925,13 +821,16 @@ class ObjectRenderer3D {
         this.gl.uniform1i(locs.instanced, on ? 1 : 0);
     }
 
-    /** Bind a TextureSet's material-property texture and texture array if they are not what this pass already has bound. */
+    /** Upload new or changed Materials and bind the table every object-shader pass reads. */
+    _bindMaterialTable(locs, program) {
+        this.materialTable.sync();
+        if (locs.materialPropertiesTexture === -1 || locs.materialPropertiesTexture === null) return;
+        this.renderer.glStateManager.bindTextureWithUniform("materialProperties", this.materialTable.texture, "TEXTURE_2D", program, "uMaterialPropertiesTexture");
+    }
+
+    /** Bind a TextureSet's texture array if it is not what this pass already has bound. */
     _bindMaterialSet(textureSet, locs, program) {
         if (!textureSet) return;
-        if (textureSet.materialPropertiesTexture && textureSet.materialPropertiesTexture !== this._boundMaterialTex && locs.materialPropertiesTexture !== -1 && locs.materialPropertiesTexture !== null) {
-            this._boundMaterialTex = textureSet.materialPropertiesTexture;
-            this.renderer.glStateManager.bindTextureWithUniform("materialProperties", textureSet.materialPropertiesTexture, "TEXTURE_2D", program, "uMaterialPropertiesTexture");
-        }
         if (textureSet.textureArray && textureSet.textureArray !== this._boundTextureArray && locs.textureArray !== -1 && locs.textureArray !== null) {
             this._boundTextureArray = textureSet.textureArray;
             this.renderer.glStateManager.bindTextureWithUniform("textureArray", textureSet.textureArray, "TEXTURE_2D_ARRAY", program, "uTextureArray");
@@ -957,13 +856,19 @@ class ObjectRenderer3D {
         const prog = this.programManager.getObjectProgram();
         const canInstance = this._canInstanceProgram(locs);
 
+        // OBJECT ALPHA (RenderableObject.alpha): an object below 1 is "faded". It skips the opaque pass and is drawn WHOLE (every
+        // triangle) in the transparent pass, with uObjectAlpha multiplying each triangle's own alpha. Faded objects are always
+        // drawn singly (never instanced). An object at alpha 0 is not drawn.
+        const faded = (e) => e.alpha < 1;
+
         // Group entries by meshId so each mesh's VAO is bound only once
         const entriesByMeshId = new Map();
         for (const entry of list) {
+            if (entry.alpha <= 0) continue;
             if (transparentPass) {
                 const m = this._meshLibrary.get(entry.meshId);
-                if (!m || m.transparentCount === 0) continue;
-            }
+                if (!m || (m.transparentCount === 0 && !faded(entry))) continue;
+            } else if (faded(entry)) continue;
             let g = entriesByMeshId.get(entry.meshId);
             if (!g) entriesByMeshId.set(entry.meshId, (g = []));
             g.push(entry);
@@ -982,7 +887,7 @@ class ObjectRenderer3D {
                 singles = [];
                 for (const e of entries) {
                     const o = e.object;
-                    const us = o && typeof o.getBoneMatrices !== "function" ? this._uniformScaleOf(e.scale) : -1;
+                    const us = o && typeof o.getBoneMatrices !== "function" && !faded(e) ? this._uniformScaleOf(e.scale) : -1;
                     if (us < 0) { singles.push(e); continue; }
                     const key = o._textureSet || null;
                     let r = bySet.get(key);
@@ -1012,23 +917,22 @@ class ObjectRenderer3D {
         const offsetOf = (mesh) => (transparentPass ? mesh.opaqueCount * 4 : 0);     // transparent triangles are packed after the opaque ones (uint32)
 
         // sweep 1: single draws (the instancing uniform is off)
-        let anyRuns = false;
+        let anyRuns = false, alphaSet = false;
         for (const { mesh, singles, runs } of plan) {
             if (runs) anyRuns = true;
             if (!singles.length) continue;
-            const count = countOf(mesh), byteOffset = offsetOf(mesh);
             // ONE call instead of ~26 bindBuffer/vertexAttribPointer/enableVertexAttribArray calls
             gl.bindVertexArray(vaoOf(mesh));
-            if (count > 0) {
-                for (const entry of singles) {
-                    this.setupObjectShader(locs, camera, -1, entry.position, entry.rotation, entry.scale, entry.object);
-                    gl.drawElements(gl.TRIANGLES, count, this.indexType, byteOffset);
-                }
-            } else {
-                // nothing to draw for these indices, but keep the bookkeeping identical to the old path
-                for (const entry of singles) this.setupObjectShader(locs, camera, -1, entry.position, entry.rotation, entry.scale, entry.object);
+            for (const entry of singles) {
+                const f = transparentPass && faded(entry);
+                // a faded object draws all its triangles (opaque ones first in the index buffer, then the transparent ones)
+                const count = f ? mesh.opaqueCount + mesh.transparentCount : countOf(mesh), byteOffset = f ? 0 : offsetOf(mesh);
+                this.setupObjectShader(locs, camera, -1, entry.position, entry.rotation, entry.scale, entry.object);
+                if (locs.objectAlpha && (f || alphaSet)) { gl.uniform1f(locs.objectAlpha, f ? entry.alpha : 1.0); alphaSet = f; }
+                if (count > 0) gl.drawElements(gl.TRIANGLES, count, this.indexType, byteOffset);
             }
         }
+        if (alphaSet) gl.uniform1f(locs.objectAlpha, 1.0);
 
         // sweep 2: every instanced run back to back. The instancing uniform goes on ONCE, the default (non-animated) bone block is bound once,
         // a run only needs its material textures (cached) and where its instances start; none of the per-object transform uniforms.
@@ -1115,6 +1019,7 @@ class ObjectRenderer3D {
             const mesh = this._meshLibrary.get(batch.meshId);
             if (!mesh) continue;
             gl.bindVertexArray(this.buildShadowVAO(mesh, shadowLocs, shadowProgram));
+            this.bindShadowMask(mesh, batch.objects[0]._textureSet || null, shadowLocs, shadowProgram);
             gl.uniform1i(shadowLocs.instBase, batch.first);
             gl.drawElementsInstanced(gl.TRIANGLES, mesh.count, gl.UNSIGNED_INT, 0, batch.count);
         }
@@ -1197,6 +1102,9 @@ class ObjectRenderer3D {
 
     _setFrameConstantUniforms(locations, program, camera) {
         const gl = this.gl;
+        if (locations.objectAlpha) gl.uniform1f(locations.objectAlpha, 1.0);   // per-object alpha: opaque unless a draw says otherwise
+        if (locations.peelMode) gl.uniform1i(locations.peelMode, 0);           // depth peeling only inside drawTransparent
+        if (locations.time) gl.uniform1f(locations.time, performance.now() / 1000);   // material scroll layers
         gl.uniformMatrix4fv(locations.projectionMatrix, false, this._uniformCache.matrices.projection);
         gl.uniformMatrix4fv(locations.viewMatrix, false, this._uniformCache.matrices.view);
 
@@ -1286,6 +1194,7 @@ class ObjectRenderer3D {
             const g2 = C.AMBIENT_GROUND_COLOR || { r: 0.35, g: 0.30, b: 0.25 };
             gl.uniform3f(locations.ambientGroundColor, g2.r, g2.g, g2.b);
         }
+        SkyRenderer3D.setUniforms(gl, program, SkyRenderer3D.resolve(C));   // the sky surfaces reflect
         if (locations.exposure !== -1 && locations.exposure !== null) {
             gl.uniform1f(locations.exposure, C.EXPOSURE !== undefined ? C.EXPOSURE.value : 1.0);
         }
@@ -1303,16 +1212,7 @@ class ObjectRenderer3D {
 
         this._setShadowUniforms();
 
-        const matTex = this.renderer.textureManager.materialPropertiesTexture;
-        if (matTex && locations.materialPropertiesTexture !== -1 && locations.materialPropertiesTexture !== null) {
-            this.renderer.glStateManager.bindTextureWithUniform(
-                "materialProperties",
-                matTex,
-                "TEXTURE_2D",
-                program,
-                "uMaterialPropertiesTexture"
-            );
-        }
+        this._bindMaterialTable(locations, program);
 
         if (
             this.lightManager.directionalLightDataTexture &&
@@ -1418,25 +1318,6 @@ class ObjectRenderer3D {
         const locs = this.programManager.getObjectLocations();
         const program = currentProgram || this.programManager.getObjectProgram();
 
-        // Bind material properties texture from TextureSet - only when it differs from what the previous object in this
-        // pass bound (hundreds of parts share one TextureSet; re-binding it for each was wasted driver work).
-        if (
-            textureSet &&
-            textureSet.materialPropertiesTexture &&
-            textureSet.materialPropertiesTexture !== this._boundMaterialTex &&
-            locs.materialPropertiesTexture !== -1 &&
-            locs.materialPropertiesTexture !== null
-        ) {
-            this._boundMaterialTex = textureSet.materialPropertiesTexture;
-            this.renderer.glStateManager.bindTextureWithUniform(
-                "materialProperties",
-                textureSet.materialPropertiesTexture,
-                "TEXTURE_2D",
-                program,
-                "uMaterialPropertiesTexture"
-            );
-        }
-
         // Bind texture array from TextureSet (same rule)
         if (
             textureSet &&
@@ -1525,12 +1406,231 @@ class ObjectRenderer3D {
         const prog = this.programManager.getObjectProgram();
         const locs = this.programManager.getObjectLocations();
         gl.useProgram(prog);
-        this._boundMaterialTex = null;
         this._boundTextureArray = null;
         this.updateUniformCache(camera);
         this._setFrameConstantUniforms(locs, prog, camera);
-        this._drawTransparentList(this._transparentQueue, locs, camera);
+        // Only meshes with see-through triangles, and faded objects, take part.
+        const list = this._transparentQueue.filter((e) => {
+            if (e.alpha <= 0) return false;
+            const m = this._meshLibrary.get(e.meshId);
+            return m && (m.transparentCount > 0 || e.alpha < 1);
+        });
+        if (list.length > 0 && !(ObjectRenderer3D.DEPTH_PEELING && this._peel(list, locs, camera))) this._drawSorted(list, locs, camera);
         this._finalizeFrame();
+    }
+
+    // ================================================================================================================
+    // SEE-THROUGH PASS: DEPTH PEELING
+    //
+    // See-through surfaces have to be blended nearest-last at EVERY PIXEL. Sorting whole objects can't do that when they
+    // cross (an iceberg through a water surface is in front of the water in one place and behind it in another), so the
+    // pass is drawn PEEL_LAYERS times, each time keeping only the nearest see-through surface not yet taken at each pixel:
+    //   1. the solid pass's depth is copied once (solid things still hide see-through ones);
+    //   2. per layer: start from the solid depth, draw every see-through object with depth testing, discarding anything
+    //      at or in front of the previous layer. What's left at each pixel is the next-nearest surface. Its colour goes to
+    //      a layer texture, its depth becomes the "previous layer" for the next round;
+    //   3. each layer is blended UNDER the ones before it (front to back) into an accumulation texture;
+    //   4. the accumulation is blended over the frame.
+    // Exact for up to PEEL_LAYERS surfaces stacked at one pixel; deeper ones are left out. Costs nothing when nothing
+    // see-through is queued; the solid pass is untouched. Off (or unsupported): sorted fallback, _drawSorted.
+    // ================================================================================================================
+    static DEPTH_PEELING = true;
+    static PEEL_LAYERS = 4;
+
+    _peel(list, locs, camera) {
+        const gl = this.gl;
+        if (!locs.peelMode || !locs.peelPrevDepth) return false;    // a shader variant without peeling
+        const P = this._peelTargets();
+        if (!P) return false;
+        const gm = this.renderer.glStateManager;
+        const W = P.w, H = P.h;
+
+        // 1. the solid pass's depth
+        gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
+        gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, P.solidFb);
+        gl.blitFramebuffer(0, 0, W, H, 0, 0, W, H, gl.DEPTH_BUFFER_BIT, gl.NEAREST);
+        // accumulation starts empty (the frame's clear colour is put back at the end: the state manager remembers it)
+        const clearWas = gl.getParameter(gl.COLOR_CLEAR_VALUE);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, P.accumFb);
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+
+        const peelUnit = gm.getTextureUnit("peelDepth"), colorUnit = gm.getTextureUnit("peelColor");
+        gl.uniform1i(locs.peelPrevDepth, peelUnit);
+        for (let layer = 0; layer < ObjectRenderer3D.PEEL_LAYERS; layer++) {
+            const cur = P.layers[layer & 1], prev = P.layers[(layer + 1) & 1];
+            // 2. this layer: solid depth, empty colour, keep the nearest surface behind the previous layer
+            gl.bindFramebuffer(gl.READ_FRAMEBUFFER, P.solidFb);
+            gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, cur.fb);
+            gl.blitFramebuffer(0, 0, W, H, 0, 0, W, H, gl.DEPTH_BUFFER_BIT, gl.NEAREST);
+            gl.bindFramebuffer(gl.FRAMEBUFFER, cur.fb);
+            gl.clear(gl.COLOR_BUFFER_BIT);
+            gl.disable(gl.BLEND);
+            gl.enable(gl.DEPTH_TEST);
+            gl.depthFunc(gl.LESS);
+            gl.depthMask(true);
+            gl.useProgram(this.programManager.getObjectProgram());
+            gl.uniform1i(locs.peelMode, layer === 0 ? 1 : 2);
+            gl.activeTexture(gl.TEXTURE0 + peelUnit);
+            gl.bindTexture(gl.TEXTURE_2D, layer === 0 ? null : prev.depth);
+            this._drawTransparentList(list, locs, camera);
+            // 3. under the layers so far
+            gl.bindFramebuffer(gl.FRAMEBUFFER, P.accumFb);
+            gl.disable(gl.DEPTH_TEST);
+            gl.enable(gl.BLEND);
+            gl.blendFuncSeparate(gl.ONE_MINUS_DST_ALPHA, gl.ONE, gl.ONE_MINUS_DST_ALPHA, gl.ONE);
+            this._peelComposite(cur.color, colorUnit);
+        }
+        // 4. over the frame
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+        this._peelComposite(P.accumColor, colorUnit);
+
+        // leave the context as the "transparent" state config describes it
+        gl.useProgram(this.programManager.getObjectProgram());
+        gl.uniform1i(locs.peelMode, 0);
+        gl.activeTexture(gl.TEXTURE0 + peelUnit);
+        gl.bindTexture(gl.TEXTURE_2D, null);
+        gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+        gl.enable(gl.DEPTH_TEST);
+        gl.depthFunc(gl.LEQUAL);
+        gl.depthMask(true);
+        gl.clearColor(clearWas[0], clearWas[1], clearWas[2], clearWas[3]);
+        return true;
+    }
+
+    // The off-screen targets, (re)made at the drawing buffer's size. null if this context can't copy the frame's depth.
+    _peelTargets() {
+        const gl = this.gl, W = gl.drawingBufferWidth, H = gl.drawingBufferHeight;
+        let P = this._peelState;
+        if (P && P.failed) return null;
+        if (P && P.w === W && P.h === H) return P;
+        if (P) this._peelFree(P);
+        // Making the textures binds each one to the ACTIVE unit. Put that unit's binding back afterwards: the state manager
+        // still thinks its own texture is there (e.g. the point-light data), and a draw sampling a leftover target that is
+        // also attached to the framebuffer being drawn is a feedback loop (an INVALID_OPERATION, and the draw is dropped).
+        const unitWas = gl.getParameter(gl.TEXTURE_BINDING_2D);
+        const depthTex = () => {        // DEPTH24_STENCIL8: the format a default framebuffer's depth copies into
+            const t = gl.createTexture();
+            gl.bindTexture(gl.TEXTURE_2D, t);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH24_STENCIL8, W, H, 0, gl.DEPTH_STENCIL, gl.UNSIGNED_INT_24_8, null);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+            return t;
+        };
+        const colorTex = () => {
+            const t = gl.createTexture();
+            gl.bindTexture(gl.TEXTURE_2D, t);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, W, H, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+            return t;
+        };
+        const fb = (color, depth) => {
+            const f = gl.createFramebuffer();
+            gl.bindFramebuffer(gl.FRAMEBUFFER, f);
+            if (color) gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, color, 0);
+            if (depth) gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_STENCIL_ATTACHMENT, gl.TEXTURE_2D, depth, 0);
+            return f;
+        };
+        P = { w: W, h: H, solidDepth: depthTex(), accumColor: colorTex(), layers: [] };
+        P.solidFb = fb(null, P.solidDepth);
+        P.accumFb = fb(P.accumColor, null);
+        for (let i = 0; i < 2; i++) { const color = colorTex(), depth = depthTex(); P.layers.push({ color, depth, fb: fb(color, depth) }); }
+        // can this context copy its frame's depth here?
+        while (gl.getError() !== gl.NO_ERROR) { /* clear */ }
+        gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
+        gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, P.solidFb);
+        gl.blitFramebuffer(0, 0, W, H, 0, 0, W, H, gl.DEPTH_BUFFER_BIT, gl.NEAREST);
+        const ok = gl.getError() === gl.NO_ERROR && gl.checkFramebufferStatus(gl.DRAW_FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.bindTexture(gl.TEXTURE_2D, unitWas);
+        if (!ok) {
+            console.warn("[ObjectRenderer3D] depth peeling unavailable here (can't copy the frame's depth): sorted see-through pass");
+            this._peelFree(P);
+            this._peelState = { failed: true };
+            return null;
+        }
+        if (!this._peelProgram) {
+            const vs = `#version 300 es
+            void main() { vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2); gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0); }`;
+            const fs = `#version 300 es
+            precision highp float;
+            uniform sampler2D uTex;
+            out vec4 fragColor;
+            void main() { fragColor = texelFetch(uTex, ivec2(gl_FragCoord.xy), 0); }`;
+            const sh = (type, src) => { const x = gl.createShader(type); gl.shaderSource(x, src); gl.compileShader(x); return x; };
+            const prog = gl.createProgram();
+            gl.attachShader(prog, sh(gl.VERTEX_SHADER, vs));
+            gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, fs));
+            gl.linkProgram(prog);
+            this._peelProgram = { prog, tex: gl.getUniformLocation(prog, "uTex"), vao: gl.createVertexArray() };
+        }
+        this._peelState = P;
+        return P;
+    }
+
+    _peelFree(P) {
+        const gl = this.gl;
+        for (const t of [P.solidDepth, P.accumColor, ...P.layers.flatMap((l) => [l.color, l.depth])]) if (t) gl.deleteTexture(t);
+        for (const f of [P.solidFb, P.accumFb, ...P.layers.map((l) => l.fb)]) if (f) gl.deleteFramebuffer(f);
+    }
+
+    // Draw a full-screen texture into the bound framebuffer with the current blending.
+    _peelComposite(tex, unit) {
+        const gl = this.gl, C = this._peelProgram;
+        gl.useProgram(C.prog);
+        gl.activeTexture(gl.TEXTURE0 + unit);
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.uniform1i(C.tex, unit);
+        gl.bindVertexArray(C.vao);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        gl.bindVertexArray(null);
+    }
+
+    // Fallback see-through pass: whole objects farthest first, no depth writes (right unless see-through objects cross).
+    _drawSorted(list, locs, camera) {
+        const gl = this.gl, cam = camera && camera.position;
+        if (cam) {
+            list = list.slice();
+            for (const e of list) e._seeDist = this._entryDistanceSq(e, cam);
+            list.sort((a, b) => b._seeDist - a._seeDist);
+        }
+        gl.depthMask(false);
+        this._drawTransparentList(list, locs, camera);
+        gl.depthMask(true);     // the state manager's cached value for this pass is true: leave the context matching it
+    }
+
+    // Centre of a mesh's bounds, in the mesh's own space (cached per triangle array).
+    _meshCentre(triangles) {
+        if (!this._meshCentres) this._meshCentres = new WeakMap();
+        let m = this._meshCentres.get(triangles);
+        if (m) return m;
+        let x0 = Infinity, y0 = Infinity, z0 = Infinity, x1 = -Infinity, y1 = -Infinity, z1 = -Infinity;
+        for (const t of triangles) for (const v of t.vertices) {
+            if (v.x < x0) x0 = v.x; if (v.x > x1) x1 = v.x;
+            if (v.y < y0) y0 = v.y; if (v.y > y1) y1 = v.y;
+            if (v.z < z0) z0 = v.z; if (v.z > z1) z1 = v.z;
+        }
+        m = x0 === Infinity ? { x: 0, y: 0, z: 0 } : { x: (x0 + x1) / 2, y: (y0 + y1) / 2, z: (z0 + z1) / 2 };
+        this._meshCentres.set(triangles, m);
+        return m;
+    }
+
+    // Squared distance from the camera to a queued object's mesh-bounds centre in the world.
+    _entryDistanceSq(e, cam) {
+        const tri = e.object && e.object.triangles;
+        const c = tri ? this._meshCentre(tri) : { x: 0, y: 0, z: 0 };
+        const sc = e.scale, sx = typeof sc === "number" ? sc : (sc && sc.x) || 1, sy = typeof sc === "number" ? sc : (sc && sc.y) || 1, sz = typeof sc === "number" ? sc : (sc && sc.z) || 1;
+        let x = c.x * sx, y = c.y * sy, z = c.z * sz;
+        const q = e.rotation;
+        if (q && (q.x || q.y || q.z)) {         // rotate by the quaternion: v + 2w(q x v) + 2 q x (q x v)
+            const tx = 2 * (q.y * z - q.z * y), ty = 2 * (q.z * x - q.x * z), tz = 2 * (q.x * y - q.y * x);
+            x += q.w * tx + (q.y * tz - q.z * ty); y += q.w * ty + (q.z * tx - q.x * tz); z += q.w * tz + (q.x * ty - q.y * tx);
+        }
+        const p = e.position || { x: 0, y: 0, z: 0 };
+        const dx = p.x + x - cam.x, dy = p.y + y - cam.y, dz = p.z + z - cam.z;
+        return dx * dx + dy * dy + dz * dz;
     }
 
     /**

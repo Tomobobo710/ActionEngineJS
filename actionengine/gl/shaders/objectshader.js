@@ -1,6 +1,50 @@
 //actionengine/gl/shaders/objectshader.js
 
 class ObjectShader {
+    /**
+     * PROCEDURAL MATERIALS: a material whose colour, bumps and glow are COMPUTED per pixel instead of read from its textures, so
+     * its picture can change shape over time (drifting plates, flickering fire, crackling energy) at GPU speed.
+     *
+     *   ShaderRegistry.for("material").register("lava", {
+     *       getGLSL: () => `...`,        // the BODY of the function below
+     *       getHelpers: () => `...`      // optional: functions it calls (prefix their names with the material's, to stay unique)
+     *   });
+     *   textureSet.setMaterialProperties("lava", { ..., procedural: "lava", proceduralParams: [7, 0.3, 0] });
+     *
+     * The body runs as
+     *   void f(vec2 uv, float t, vec3 p, inout vec4 albedo, inout vec3 normal, inout vec3 emissive)
+     *     uv        the triangle's texture coordinates (one tile = 0..1; repeat with fract() to tile)
+     *     t         seconds
+     *     p         proceduralParams
+     *     albedo    rgb colour as authored (sRGB, like a texture) and alpha; starts (1, 1, 1, 1)
+     *     normal    tangent-space surface direction, z out of the surface (like a normal map); starts (0, 0, 1)
+     *     emissive  glow, sRGB; starts black
+     * It's compiled into the object shader itself, so lighting, shadows, see-through and everything else treat the result
+     * exactly like a textured material. Only that material's pixels run it; every other pixel pays one comparison. The
+     * material still needs an albedo layer in its set (triangles find their material by it); its pixels are not read.
+     * Registering a material after the renderer started rebuilds the object shader once.
+     */
+    static proceduralGLSL() {
+        const reg = ShaderRegistry.for("material"), names = reg.names();
+        let code = "", calls = "";
+        names.forEach((name, i) => {
+            const v = reg.get(name), id = i + 1;
+            code += `
+    // ---- procedural material "${name}" (${id}) ----
+` + (v.getHelpers ? v.getHelpers() : "") +
+                `
+    void aeProc${id}(vec2 uv, float t, vec3 p, inout vec4 albedo, inout vec3 normal, inout vec3 emissive) {
+${v.getGLSL ? v.getGLSL() : ""}
+    }
+`;
+            calls += `        ${i ? "else " : ""}if (id == ${id}) aeProc${id}(uv, t, p, albedo, normal, emissive);
+`;
+        });
+        return code + `
+    void aeProcedural(int id, vec2 uv, float t, vec3 p, inout vec4 albedo, inout vec3 normal, inout vec3 emissive) {
+${calls}    }`;
+    }
+
     constructor() {
         // Normal mapping helper functions (shared across all shaders)
         this.normalMappingFunctions = `
@@ -24,6 +68,13 @@ class ObjectShader {
                 // Transform normal from tangent space to world space
                 vec3 normalWorldSpace = TBN * normalTangentSpace;
                 return normalize(normalWorldSpace);
+            }
+            // The same with a bump strength: scale multiplies the map's sideways tilt (1 = as painted, 0 = flat)
+            vec3 sampleNormalMap(sampler2DArray normalMap, int mapIndex, vec2 texCoord, vec3 normal, vec3 tangent, vec3 bitangent, float scale) {
+                if (mapIndex < 0) return normal;
+                vec3 n = texture(normalMap, vec3(texCoord, float(mapIndex))).rgb * 2.0 - 1.0;
+                n = normalize(vec3(n.xy * scale, n.z));
+                return normalize(mat3(normalize(tangent), normalize(bitangent), normalize(normal)) * n);
             }
         `;
 
@@ -127,15 +178,12 @@ class ObjectShader {
     // Attributes - data coming in per vertex
     in vec3 aPosition;
     in vec3 aNormal;
-    in vec3 aTangent;
+    in vec4 aTangent;                   // xyz, and w = handedness (+1 / -1: mirrored UVs)
     in vec3 aColor;
     in float aAlpha;
     in vec2 aTexCoord;
-    in float aTextureIndex;
-    in float aUseTexture;
-    in float aNormalMapIndex;
-    in float aMetallicRoughnessMapIndex;
-    in float aEmissiveMapIndex;
+    in vec2 aTexCoord1;                 // second UV set (a copy of the first when the mesh has none)
+    in float aMaterial;                 // row in the MaterialTable (rendering/material.js)
     
     // Skeletal animation attributes
     in ivec4 aBoneIndices;
@@ -178,14 +226,11 @@ class ObjectShader {
     out vec3 vColor;
     out float vAlpha;
     out vec3 vViewDir;       // Direction to camera
-    flat out float vTextureIndex;
+    flat out float vMaterial;
     out vec2 vTexCoord;
-    flat out float vUseTexture;
+    out vec2 vTexCoord1;
     out float vFragDepth;    // For logarithmic depth buffer
     out float vViewDepth;    // Linear view-space depth (forward distance) for CSM cascade selection
-    flat out float vNormalMapIndex;
-    flat out float vMetallicRoughnessMapIndex;
-    flat out float vEmissiveMapIndex;
     
     ${this.getMatrixConstructionHelpers()}
     
@@ -220,8 +265,8 @@ class ObjectShader {
         vNormal = worldNormal;
         
         // Transform tangent to world space and calculate bitangent
-        vTangent = quaternionToMatrix(MODEL_ROT) * aTangent;
-        vBitangent = cross(normalize(vNormal), normalize(vTangent));
+        vTangent = quaternionToMatrix(MODEL_ROT) * aTangent.xyz;
+        vBitangent = cross(normalize(vNormal), normalize(vTangent)) * (aTangent.w < 0.0 ? -1.0 : 1.0);
         
         // Calculate view direction
         vViewDir = normalize(uCameraPos - worldPos.xyz);
@@ -250,11 +295,8 @@ class ObjectShader {
         vColor = aColor;
         vAlpha = aAlpha;
         vTexCoord = aTexCoord;
-        vTextureIndex = aTextureIndex;
-        vUseTexture = aUseTexture;
-        vNormalMapIndex = aNormalMapIndex;
-        vMetallicRoughnessMapIndex = aMetallicRoughnessMapIndex;
-        vEmissiveMapIndex = aEmissiveMapIndex;
+        vTexCoord1 = aTexCoord1;
+        vMaterial = aMaterial;
         
         // Final position
         gl_Position = uProjectionMatrix * uViewMatrix * worldPos;
@@ -403,6 +445,27 @@ class ObjectShader {
             }
             
             // Cook-Torrance BRDF specular calculation
+            // How much of the surroundings a surface reflects at this view angle, folded over all directions
+            // (a fitted curve: x scales F0, y is added). Lets ambient light reflect off metal and at grazing angles.
+            vec2 envBRDF(float NdotV, float roughness) {
+                const vec4 c0 = vec4(-1.0, -0.0275, -0.572, 0.022);
+                const vec4 c1 = vec4(1.0, 0.0425, 1.04, -0.04);
+                vec4 r = roughness * c0 + c1;
+                float a004 = min(r.x * r.x, exp2(-9.28 * NdotV)) * r.x + r.y;
+                return vec2(-1.04, 1.04) * a004 + r.zw;
+            }
+
+            // Sheen: a soft lobe that grows toward grazing angles (cloth). Distribution and visibility for roughness r.
+            float sheenLobe(vec3 N, vec3 L, vec3 V, float r) {
+                vec3 H = normalize(V + L);
+                float a = max(r * r, 0.0001), NdotH = max(dot(N, H), 0.0);
+                float NdotL = max(dot(N, L), 0.0), NdotV = max(dot(N, V), 0.0);
+                float sin2 = 1.0 - NdotH * NdotH;
+                float D = (2.0 + 1.0 / a) * pow(sin2, 0.5 / a) / (2.0 * 3.14159265);
+                float Vis = 1.0 / (4.0 * (NdotL + NdotV - NdotL * NdotV) + 0.0001);
+                return D * Vis * NdotL;
+            }
+
             vec3 specularBRDF(vec3 N, vec3 L, vec3 V, vec3 baseF0, float roughness) {
                 vec3 H = normalize(V + L);
                 
@@ -656,9 +719,9 @@ class ObjectShader {
     in vec3 vColor;
     in float vAlpha;
     in vec2 vTexCoord;
+    in vec2 vTexCoord1;
     in float vLighting;
-    flat in float vTextureIndex;
-    flat in float vUseTexture;
+    flat in float vMaterial;
     in vec4 vFragPosLightSpace;
     in vec3 vNormal;
     in vec3 vTangent;
@@ -668,9 +731,12 @@ class ObjectShader {
     in vec3 vViewDir;   // Direction to camera
     in float vFragDepth;  // For logarithmic depth
     in float vViewDepth;  // Linear view-space depth (forward distance) — used for CSM cascade select
-    flat in float vNormalMapIndex;
-    flat in float vMetallicRoughnessMapIndex;
-    flat in float vEmissiveMapIndex;
+    // This fragment's material, unpacked at the top of main() from its MaterialTable row
+    float vTextureIndex;                // base colour layer
+    float vUseTexture;                  // 1 when there is one
+    float vNormalMapIndex;
+    float vMetallicRoughnessMapIndex;
+    float vEmissiveMapIndex;
     
     // Texture array for albedo textures
     uniform sampler2DArray uTextureArray;
@@ -758,12 +824,22 @@ class ObjectShader {
     uniform float uMetallic;
     uniform float uIOR;
     uniform float uTransmission;
-    uniform sampler2D uMaterialPropertiesTexture;
+    uniform sampler2D uMaterialPropertiesTexture;   // the MaterialTable
+    // MATERIAL ROW: texel k of this fragment's material (layout: MaterialTable in rendering/material.js)
+    vec4 matRow(int k) { int t = int(vMaterial + 0.5) * 24 + k; return texelFetch(uMaterialPropertiesTexture, ivec2(t % 1024, t / 1024), 0); }
+    // The UVs for texture slot k (0 base, 1 normal, 2 metallic-roughness, 3 occlusion, 4 emissive): its UV set, placed
+    // by the material's transform for that slot.
+    vec2 matUV(int k) {
+        vec4 a = matRow(9 + k * 2), b = matRow(10 + k * 2);
+        vec2 uv = a.w > 0.5 ? vTexCoord1 : vTexCoord;
+        return vec2(dot(a.xy, uv) + a.z, dot(b.xy, uv) + b.z);
+    }
     
     // Lighting intensity controls
     uniform float uAmbientIntensity;
     uniform vec3 uAmbientSkyColor;    // hemisphere ambient tint from above
     uniform vec3 uAmbientGroundColor; // hemisphere ambient tint from below
+    ${SkyRenderer3D.GLSL}
     uniform float uExposure;          // pre-tonemap exposure multiplier
     uniform bool uTonemapEnabled;     // ACES filmic tonemap on output
     uniform float uShadowDarkness;
@@ -848,6 +924,12 @@ class ObjectShader {
         return light;
     }
     
+    uniform float uObjectAlpha;   // the whole object's alpha (RenderableObject.alpha), on top of each triangle's
+    // DEPTH PEELING (see-through pass, ObjectRenderer3D.drawTransparent). 0: off. 1: first layer. 2: a later layer: keep only
+    // what lies behind the previous layer (uPeelPrevDepth). While peeling the colour comes out premultiplied by its alpha.
+    uniform int uPeelMode;
+    uniform float uTime;          // seconds, for scroll layers
+    uniform highp sampler2D uPeelPrevDepth;
     out vec4 fragColor;
     
     // Shadow mapping functions
@@ -952,15 +1034,61 @@ class ObjectShader {
         return shadow;
     }
     
+${ObjectShader.proceduralGLSL()}
+
+    // SCROLL LAYERS (TextureSet scrollLayers): a material with layers reads each of its textures once per layer, each slid by
+    // its own speed over time, and averages them. No layers: one plain read, as always.
+    int scrollCount = 0;
+    vec2 scrollOff[3];
+    vec4 sampleLayers(float layer, vec2 uv) {
+        if (scrollCount == 0) return texture(uTextureArray, vec3(uv, layer));
+        vec4 c = vec4(0.0);
+        for (int k = 0; k < 3; k++) { if (k >= scrollCount) break; c += texture(uTextureArray, vec3(uv + scrollOff[k], layer)); }
+        return c / float(scrollCount);
+    }
+
     void main() {
+        int procId = 0;                             // a procedural material (0 = none): its colour, bumps, glow
+        vec4 procAlbedo = vec4(1.0);
+        vec3 procNormal = vec3(0.0, 0.0, 1.0);
+        vec3 procEmissive = vec3(0.0);
+        vec4 mLayers = matRow(5);
+        vec4 mEmissive = matRow(6);
+        vec4 mFlags = matRow(7);
+        vTextureIndex = mLayers.r;
+        vUseTexture = mLayers.r >= 0.0 ? 1.0 : 0.0;
+        vNormalMapIndex = mLayers.g;
+        vMetallicRoughnessMapIndex = mLayers.b;
+        vEmissiveMapIndex = mLayers.a;
+        // each texture's own UVs (its UV set and placement)
+        vec2 uvBase = matUV(0), uvNormal = matUV(1), uvMR = matUV(2), uvOcc = matUV(3), uvEmissive = matUV(4);
+        if (vUseTexture > 0.5) {
+            vec4 s4 = matRow(4);
+            procId = int(s4.r + 0.5);
+            if (procId > 0) aeProcedural(procId, uvBase, uTime, s4.gba, procAlbedo, procNormal, procEmissive);
+            vec4 s2 = matRow(2);
+            scrollCount = int(s2.g + 0.5);
+            if (scrollCount > 0) {
+                vec4 s3 = matRow(3);
+                scrollOff[0] = fract(s2.ba * uTime); scrollOff[1] = fract(s3.rg * uTime); scrollOff[2] = fract(s3.ba * uTime);
+            }
+        }
         // Base color calculation
         vec4 baseColor;
         if (vUseTexture > 0.5) {  // Check if this fragment uses texture
-            baseColor = texture(uTextureArray, vec3(vTexCoord, vTextureIndex));
+            baseColor = procId > 0 ? procAlbedo : sampleLayers(vTextureIndex, uvBase);
             baseColor.a *= vAlpha;  // Apply triangle alpha to textured fragments
             baseColor.rgb *= vColor;  // per-vertex tint (e.g. baked AO); no-op when vColor is white
         } else {
             baseColor = vec4(vColor, vAlpha);
+        }
+        // ALPHA MODE: MASK = below the cutoff is a hole, above it solid; OPAQUE = alpha ignored; BLEND / as painted = alpha used
+        int alphaMode = int(mFlags.r + 0.5);
+        if (alphaMode == 1) {
+            if (baseColor.a < mFlags.g) discard;
+            baseColor.a = 1.0;
+        } else if (alphaMode == 3) {
+            baseColor.a = 1.0;                      // OPAQUE: solid, whatever the alpha says (object fading still applies)
         }
         // Linear workflow: decode authored sRGB albedo to linear before any lighting math.
         baseColor.rgb = sRGBToLinear(baseColor.rgb);
@@ -968,8 +1096,18 @@ class ObjectShader {
         // Sample normal map if available
         vec3 surfaceNormal = normalize(vNormal);
         int normalMapIdx = int(vNormalMapIndex);
-        if (normalMapIdx >= 0) {
-            vec3 sampledNormal = sampleNormalMap(uTextureArray, normalMapIdx, vTexCoord, vNormal, vTangent, vBitangent);
+        if (procId > 0) {
+            vec3 pn = mat3(normalize(vTangent), normalize(vBitangent), normalize(vNormal)) * normalize(procNormal);
+            surfaceNormal = normalize(mix(surfaceNormal, normalize(pn), uNormalMapStrength));
+        } else if (normalMapIdx >= 0) {
+            vec3 sampledNormal;
+            float nScale = mFlags.b;
+            if (scrollCount == 0) sampledNormal = sampleNormalMap(uTextureArray, normalMapIdx, uvNormal, vNormal, vTangent, vBitangent, nScale);
+            else {
+                sampledNormal = vec3(0.0);
+                for (int k = 0; k < 3; k++) { if (k >= scrollCount) break; sampledNormal += sampleNormalMap(uTextureArray, normalMapIdx, uvNormal + scrollOff[k], vNormal, vTangent, vBitangent, nScale); }
+                sampledNormal = normalize(sampledNormal);
+            }
             // Blend between surface normal and sampled normal based on strength
             surfaceNormal = normalize(mix(surfaceNormal, sampledNormal, uNormalMapStrength));
         }
@@ -977,8 +1115,12 @@ class ObjectShader {
         // Sample emissive map if available
         vec3 emissiveColor = vec3(0.0);
         int emissiveMapIdx = int(vEmissiveMapIndex);
-        if (emissiveMapIdx >= 0) {
-            emissiveColor = sRGBToLinear(texture(uTextureArray, vec3(vTexCoord, emissiveMapIdx)).rgb);
+        if (procId > 0) {
+            emissiveColor = sRGBToLinear(procEmissive);
+        } else if (emissiveMapIdx >= 0) {
+            emissiveColor = sRGBToLinear(sampleLayers(float(emissiveMapIdx), uvEmissive).rgb) * mEmissive.rgb;
+        } else {
+            emissiveColor = mEmissive.rgb;          // the material's own glow (linear), no map
         }
         
         // Compute PBR lighting
@@ -995,31 +1137,24 @@ class ObjectShader {
         float attenuationDistance = 1.0;
         vec3 volumeColor = vec3(1.0);
         
-        if (vUseTexture > 0.5) {
-            // Sample per-texture material properties
-            // Texture is tripled width to store 12 channels (3 RGBA samples per texture)
-            float textureSize = float(textureSize(uMaterialPropertiesTexture, 0).x);
-            float textureSampleIndex = vTextureIndex * 3.0; // Each texture occupies 3 slots
-            float textureCoord = (textureSampleIndex + 0.5) / textureSize;
-            float sampleOffset = 1.0 / textureSize;
-            
-            // First sample: roughness, metallic, ior, transmission
-            vec4 materialProps = texture(uMaterialPropertiesTexture, vec2(textureCoord, 0.5));
-            roughness = materialProps.r;
-            metallic = materialProps.g;
-            ior = materialProps.b;
-            transmission = materialProps.a;
-            
-            // Second sample: volumeThickness, volumeAttenuationDistance, volumeColor.r, volumeColor.g
-            vec4 volumeProps = texture(uMaterialPropertiesTexture, vec2(textureCoord + sampleOffset, 0.5));
-            volumeThickness = volumeProps.r;
-            attenuationDistance = volumeProps.g;
-            volumeColor.r = volumeProps.b;
-            volumeColor.g = volumeProps.a;
-            
-            // Third sample: volumeColor.b
-            vec4 volumeProps2 = texture(uMaterialPropertiesTexture, vec2(textureCoord + sampleOffset * 2.0, 0.5));
-            volumeColor.b = volumeProps2.r;
+        {
+            // the material's numbers; flagged ones fall back to the renderer's global settings
+            vec4 m0 = matRow(0), m1 = matRow(1), m2 = matRow(2);
+            int flags = int(mFlags.a + 0.5);
+            if ((flags & 1) == 0) roughness = m0.r;
+            if ((flags & 2) == 0) metallic = m0.g;
+            if ((flags & 4) == 0) ior = m0.b;
+            if ((flags & 8) == 0) transmission = m0.a;
+            volumeThickness = m1.r;
+            attenuationDistance = m1.g;
+            volumeColor = vec3(m1.b, m1.a, m2.r);
+        }
+        // metallic-roughness map: green scales roughness, blue scales metallic (the data is stored as-is, no colour decode)
+        int mrIdx = int(vMetallicRoughnessMapIndex);
+        if (mrIdx >= 0) {
+            vec4 mr = texture(uTextureArray, vec3(uvMR, float(mrIdx)));
+            roughness *= mr.g;
+            metallic *= mr.b;
         }
         
         // Calculate F0 from IOR: F0 = ((n - 1) / (n + 1))^2
@@ -1045,6 +1180,21 @@ class ObjectShader {
         // Hemisphere ambient — sky/ground indirect fill. Kept SEPARATE from the shadow term below
         // (shadow occludes the sun, not the sky), so shadowed areas don't go dead-flat.
         vec3 ambient = hemisphereAmbient(N);
+        // occlusion map: red darkens the ambient fill only (direct light already has shadows), by the material's strength
+        int occIdx = int(mEmissive.a);
+        float occlusion = 1.0;
+        if (occIdx >= 0) occlusion = mix(1.0, texture(uTextureArray, vec3(uvOcc, float(occIdx))).r, matRow(8).r);
+        // Ambient reflection: the sky (SkyRenderer3D) seen in the mirror direction, blurring as the surface roughens. Metal gets its look from this (its diffuse is zero); other surfaces get a faint sheen.
+        vec3 Rdir = reflect(-V, N);
+        vec3 ambientReflect = skyEnvironment(Rdir, N, roughness);
+        vec2 envAB = envBRDF(max(dot(N, V), 0.0), roughness);
+        // Horizon fading: a bump tilted away from the viewer reflects down into the surface itself, which shows nothing
+        // of the sky (the bump in front hides it). Fade those reflections out instead of treating them as edge-on.
+        float horizonFade = clamp(1.0 + dot(Rdir, normalize(vNormal)), 0.0, 1.0);
+        horizonFade *= horizonFade;
+        float skyVisible = 1.0 - clamp(matRow(8).g, 0.0, 1.0);     // specular occlusion: sky hidden by the surroundings
+        vec3 ambientSpecular = ambientReflect * (baseF0 * envAB.x + envAB.y) * occlusion * horizonFade * skyVisible;
+        ambient *= occlusion;
 
         // Direct sun diffuse
         vec3 lightColor = length(uLightColor) > 0.0 ? uLightColor : vec3(0.3);
@@ -1118,10 +1268,32 @@ class ObjectShader {
         
         
         // Direct sun (diffuse + specular), occluded by the shadow term ONLY.
-        vec3 directLit = uDirectionalLightEnabled ? (diffuseLighting * baseColor.rgb + specular) * shadow : vec3(0.0);
+        // Metal has no diffuse: its colour lives in its reflections (baseF0).
+        vec3 directLit = uDirectionalLightEnabled ? (diffuseLighting * baseColor.rgb * (1.0 - metallic) + specular) * shadow : vec3(0.0);
         // Ambient/indirect fill — NOT shadowed (this is the decouple/bug-fix).
-        vec3 ambientLit = ambient * baseColor.rgb;
+        vec3 ambientLit = ambient * baseColor.rgb * (1.0 - metallic) + ambientSpecular;
         vec3 color = directLit + ambientLit;
+
+        // Layers on top. Sheen: a tinted glow strongest at grazing angles. Clearcoat: a clear glossy coat with its own
+        // roughness on the un-bumped surface; what it reflects is taken from the light reaching the layer below.
+        vec4 sheenRow = matRow(19), coatRow = matRow(20);
+        if (max(sheenRow.r, max(sheenRow.g, sheenRow.b)) > 0.0) {
+            float sr = max(sheenRow.a, 0.07);
+            vec3 sheenSun = uDirectionalLightEnabled ? lightColor * max(uLightIntensity, 1.0) * sheenLobe(N, L, V, sr) * shadow : vec3(0.0);
+            float graze = 1.0 - max(dot(N, V), 0.0);
+            vec3 sheenAmbient = ambient * graze * graze * (1.0 - 0.5 * sr);
+            color = color * (1.0 - 0.157 * max(sheenRow.r, max(sheenRow.g, sheenRow.b))) + sheenRow.rgb * (sheenSun + sheenAmbient);
+        }
+        if (coatRow.r > 0.0) {
+            vec3 Nc = normalize(vNormal);
+            float cr = clamp(coatRow.g, 0.03, 1.0);
+            float NcV = max(dot(Nc, V), 0.0);
+            float Fc = 0.04 + 0.96 * pow(1.0 - NcV, 5.0);
+            vec3 coatSun = uDirectionalLightEnabled ? specularBRDF(Nc, L, V, vec3(0.04), cr) * shadow : vec3(0.0);
+            vec2 cAB = envBRDF(NcV, cr);
+            vec3 coatAmbient = skyEnvironment(reflect(-V, Nc), Nc, cr) * (0.04 * cAB.x + cAB.y) * occlusion * skyVisible;
+            color = color * (1.0 - coatRow.r * Fc) + coatRow.r * (coatSun + coatAmbient);
+        }
 
         // Add point lights (each already occluded by its own shadow + attenuation)
         if (uPointLightCount > 0) {
@@ -1162,13 +1334,18 @@ class ObjectShader {
         }
         color = linearToSRGB(color);
 
-        fragColor = vec4(color, finalAlpha);
+        fragColor = vec4(color, finalAlpha * uObjectAlpha);
         
         // Logarithmic depth buffer encoding
         // Increases precision for distant fragments
         // Formula: log2(depth) / log2(farPlane + 1.0)
         float logDepth = log2(vFragDepth) / log2(uFarPlane + 1.0);
         gl_FragDepth = logDepth;
+        if (uPeelMode > 0) {
+            // the stored depth is 24-bit: a fragment within a step or two of the previous layer IS that layer
+            if (uPeelMode == 2 && logDepth <= texelFetch(uPeelPrevDepth, ivec2(gl_FragCoord.xy), 0).r + 2.5e-7) discard;
+            fragColor = vec4(fragColor.rgb * fragColor.a, fragColor.a);
+        }
     }`;
     }
 
@@ -1261,6 +1438,7 @@ class ObjectShader {
         out vec4 fragColor;
         
         uniform float uFarPlane;  // For logarithmic depth
+        uniform float uObjectAlpha;  // the whole object's alpha (RenderableObject.alpha)
         
         void main() {
             float edgeWidth = 1.0;
@@ -1269,9 +1447,9 @@ class ObjectShader {
             float edge = min(min(a3.x, a3.y), a3.z);
             
             if (edge < 0.9) {
-                fragColor = vec4(1.0, 0.0, 0.0, vAlpha) * vLighting;
+                fragColor = vec4(1.0, 0.0, 0.0, vAlpha * uObjectAlpha) * vLighting;
             } else {
-                fragColor = vec4(0.0, 0.0, 0.0, vAlpha);
+                fragColor = vec4(0.0, 0.0, 0.0, vAlpha * uObjectAlpha);
             }
             
             // Logarithmic depth buffer encoding

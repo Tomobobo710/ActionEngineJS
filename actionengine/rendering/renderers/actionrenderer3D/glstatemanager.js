@@ -35,7 +35,9 @@ class GLStateManager {
             directionalCascadeArray: 14, // CSM depth TEXTURE_2D_ARRAY (cascaded directional shadows)
             textureArray: 20,
             instanceData: 21,           // GPU instancing transforms (RGBA32F, 2 texels per instance)
-            spriteTexture: 15
+            spriteTexture: 15,
+            peelDepth: 16,              // depth peeling: the previous see-through layer's depth
+            peelColor: 17               // depth peeling: a peeled layer / the accumulated layers, while compositing
         };
 
         // State configurations for each renderer type
@@ -73,6 +75,12 @@ class GLStateManager {
                 blendFunc: { src: "SRC_ALPHA", dst: "ONE_MINUS_SRC_ALPHA" },
                 depthTest: true,
                 depthFunc: "LEQUAL",
+                depthMask: true,
+                cullFace: false
+            },
+            sky: {
+                blend: false,
+                depthTest: false,   // behind everything; with the test off nothing is written to depth
                 depthMask: true,
                 cullFace: false
             },

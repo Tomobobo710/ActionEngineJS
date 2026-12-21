@@ -2,30 +2,60 @@
  * textures.js - how textures, normal maps and materials work in ActionEngine.
  *
  * RUN IT: serve the repo root with any static server (for example `node serve.js`) and open /demos/textures/index.html.
- * Drag to orbit, wheel to zoom. Everything you see is painted in code (no image files).
+ * Drag to orbit, wheel to zoom, and switch scenes with the buttons at the bottom. Everything you see is made in code (no image
+ * files): painted on the CPU, or computed on the GPU.
+ *
+ *   TEXTURES scene:  how pixels get onto a surface: painting, the texture set, UVs and tangents, normal maps, moving textures.
+ *   MATERIALS scene: everything a surface can do with them: metallic and roughness, clearcoat, sheen, glow, maps, alpha modes,
+ *                    double-sided, texture transforms, a second UV set, vertex colours, specular occlusion, sharing a look.
  *
  * THE RECIPE, in the order this file does it:  _boot() paints canvases (section 1) -> _buildTextureSet() packs them into one set
  * (section 2) -> Game.surface() builds triangles that point at the layers (section 3) -> _add() attaches the set to each object ->
- * action_draw() renders them.
+ * action_draw() renders the current scene.
  *
- * THE TEXTURE CONTRACT. Every line of this file is an instance of one of these six rules:
+ * THE CONTRACT. Every line of this file is an instance of one of these rules:
  *
  *   1. Pixels live in canvases. Paint them in code (section 1), or decode an image: the engine takes either.
  *   2. All layers of a model go into ONE TextureSet: a single GPU TEXTURE_2D_ARRAY. A "texture" is just a LAYER INDEX.
  *      Albedo, normal map and emissive map of one material are three separate layers. All layers share one size: the set takes
  *      the largest image and scales every smaller one up to it. The number of layers is limited by the GPU
  *      (MAX_ARRAY_TEXTURE_LAYERS: 2048 on the machine this was tested on).
- *   3. A Triangle picks its layers with  triangle.material = { useTexture, textureIndex, normalMapIndex, emissiveMapIndex }
- *      (-1 = none) and needs  uvs (3 x {u, v}).  With a normal map it also needs  tangents (3 x Vector3): they default to +x,
- *      which is only right where image-right happens to be +x (on a face looking along x it visibly breaks the shading).  vertexNormals (3 x Vector3) give smooth shading (without them: flat).
- *      Its  color  must be '#ffffff': the triangle color MULTIPLIES the texture, and the default is magenta.
+ *   3. What a triangle looks like, two ways (both shown in the MATERIALS scene):
+ *      a) FIELDS ON THE TRIANGLE: t.textureIndex, t.normalMapIndex, t.emissiveMapIndex (layer numbers, -1 = none), t.roughness,
+ *         t.metallic... any Material field. Quick, and right for one-offs. The TEXTURES scene is built this way.
+ *      b) A MATERIAL: t.material = new Material({...}). One look many triangles share: change its fields, call
+ *         material.changed(), and every triangle using it follows. Right for a look several things share, or that changes
+ *         while the game runs. rendering/material.js lists every field.
+ *      Either way a textured triangle needs  uvs (3 x {u, v}); with a normal map also  tangents (3 x Vector3): they default to
+ *      +x, which is only right where image-right happens to be +x.  vertexNormals (3 x Vector3) give smooth shading (without
+ *      them: flat). Its  color  MULTIPLIES the texture: '#ffffff' leaves it unchanged (the default is magenta). A Material has
+ *      no colour of its own: the colour is the triangle's.
  *   4. The RenderableObject holding those triangles must point at its set:  object._textureSet = set.
  *   5. The shader has NO height / bump / parallax sampling. A "bump map" is a height field that YOU turn into a
- *      normal map on the CPU (Game.normalMap). Only the normal map ever reaches the GPU.
- *   6. roughness / metallic / ior are per LAYER, not per pixel: set.setMaterialProperties(layerName, {...}).
- *      (The metallicRoughnessMapIndex triangle field is plumbed through but the shader does not sample it.)
+ *      normal map on the CPU (Game.normalMap); only the normal map reaches the GPU. (A procedural material, rule 7, is the
+ *      exception: its own GLSL works out its bumps from a height it computes.) How strong it looks: the global slider times
+ *      the surface's own normalScale.
+ *   6. roughness / metallic / ior for triangles that don't set their own can come from the texture LAYER:
+ *      set.setMaterialProperties(layerName, {...}) gives every such triangle drawing that layer those numbers (TEXTURES scene).
+ *      A Material carries its own and ignores the layer's. Per PIXEL: a metallic-roughness map (MATERIALS scene).
+ *   7. MOVING materials, three ways (each a field, so it works on a Material, a triangle or a layer alike):
+ *      - SLIDING (free, on the GPU):  scrollLayers: [[u, v], [u, v]]. Each [u, v] is a speed in texture repeats per second
+ *        (up to 3 layers). The shader reads the material's albedo, normal map and emissive map once per layer, each slid by its
+ *        own speed over time, and averages them. Two or three layers in different directions read as rippling water, one layer
+ *        is a conveyor belt or a drifting cloud. The texture must tile. See WATER (paintWater).
+ *      - CHANGING SHAPE (CPU): repaint the pixels and re-upload the layers. Costs a few ms of CPU per repaint, plus the
+ *        upload. See LAVA (paintLava, lavaFrame, _updateLava).
+ *      - CHANGING SHAPE (GPU): a PROCEDURAL material. Its picture is computed per pixel, every frame, by a small piece of GLSL
+ *        you register:  ShaderRegistry.for('material').register(name, { getHelpers, getGLSL })  and point the material at:
+ *        procedural: name, proceduralParams: [a, b, c].  The code is compiled into the object shader, so lighting, shadows and
+ *        see-through treat it like any texture; only its own pixels run it. The contract (inputs uv, t, p; outputs albedo,
+ *        normal, emissive) is in ObjectShader.proceduralGLSL. See LAVA (GPU) (paintMolten, MOLTEN_GLSL).
+ *   8. SEE-THROUGH: renderableObject.alpha (0..1, default 1) fades a WHOLE object, whatever its textures say. Below 1 the object
+ *      is drawn in the see-through pass, which works out what's in front at every pixel, so see-through things can cross each
+ *      other and still look right. At 0 it isn't drawn and casts no shadow. See STEEL: the torus is half see-through.
+ *      Per pixel, from the texture's alpha: alphaMode "MASK" (holes), "BLEND" (see-through), "OPAQUE" (ignored): ALPHA MODES.
  *
- * Sections:  1 PAINTING  ->  2 THE TEXTURE SET  ->  3 GEOMETRY WITH UVs + TANGENTS  ->  4 THE SCENE  ->  5 THE GAME
+ * Sections:  1 PAINTING  ->  2 THE TEXTURE SET  ->  3 GEOMETRY WITH UVs + TANGENTS  ->  4 THE SCENES  ->  5 THE GAME
  */
 
 class Game {
@@ -43,6 +73,8 @@ class Game {
      *     height field  --->  albedo   (color, darkened in the crevices: baked ambient occlusion)
      *                   --->  normal   (Sobel slope of the height field, packed as rgb = n * 0.5 + 0.5)
      *                   --->  emissive (optional: glow, added on top of the lighting)
+     *
+     * The exception is MOLTEN (LAVA (GPU)): its picture isn't painted here at all, the GPU computes it (rule 7).
      * ========================================================================================================================== */
 
     static MATERIALS = [
@@ -51,6 +83,8 @@ class Game {
         { name: 'planks', title: 'Wood planks', paint: () => Game.paintPlanks() },
         { name: 'metal', title: 'Riveted steel', paint: () => Game.paintMetal() },
         { name: 'lava', title: 'Lava rock (emissive)', paint: () => Game.paintLava() },
+        { name: 'water', title: 'Water (scroll layers)', paint: () => Game.paintWater() },
+        { name: 'molten', title: 'Lava (GPU procedural)', paint: () => Game.paintMolten() },
         { name: 'uvgrid', title: 'UV grid (debug)', paint: () => Game.paintUVGrid() }
     ];
 
@@ -177,7 +211,7 @@ class Game {
     //     n = normalize(-dh/dx * strength, -dh/dy * strength, 1)        stored as  rgb = n * 0.5 + 0.5
     // A perfectly flat pixel is n = (0, 0, 1) = rgb (128, 128, 255): that is why every normal map is mostly blue.
     // Convention (OpenGL / glTF): red = +x = image right, green = +y = image UP, blue = out of the surface.
-    // `strength` is how deep the relief looks: bigger = steeper normals. (The GPU side has its own global strength: see the slider.)
+    // `strength` is how deep the relief looks: bigger = steeper normals. (On the GPU: the global slider times the surface's normalScale.)
     // Sampling wraps, so a tileable height field gives a tileable normal map.
     static normalMap(height, strength = 3) {
         const S = Game.S;
@@ -193,8 +227,48 @@ class Game {
     static heightImage(height) {
         return Game.image((x, y, i) => [height[i] * 255, height[i] * 255, height[i] * 255]);
     }
+    // Like image(), with alpha: fn(x, y, i) -> [r, g, b, a] (0..255).
+    static imageRGBA(fn) {
+        const S = Game.S;
+        const c = Game.canvas(), ctx = c.getContext('2d'), img = ctx.createImageData(S, S), d = img.data;
+        for (let y = 0, i = 0; y < S; y++) {
+            for (let x = 0; x < S; x++, i++) {
+                const p = fn(x, y, i);
+                d[i * 4] = p[0]; d[i * 4 + 1] = p[1]; d[i * 4 + 2] = p[2]; d[i * 4 + 3] = p[3];
+            }
+        }
+        ctx.putImageData(img, 0, 0);
+        return c;
+    }
 
-    // ---- the materials: each paint method returns { albedo, height, normal, emissive, roughness, metallic } ----------------------
+    // ---- extra layers for the MATERIALS scene ---------------------------------------------------------------------------------
+    static paintExtras(materials) {
+        const by = (name) => materials.find((m) => m.name === name);
+        // METALLIC-ROUGHNESS MAP for the steel: green = roughness, blue = metallic (red unused), each multiplying the Material's
+        // number. Painted from the same noise as paintMetal, so its rust lines up with the rust in the albedo: rust is rough and
+        // not metal, bare steel is metal and fairly smooth, and the brushed streaks are smoother still.
+        const brush = Game.fbm(2, 220, 2, 41), patina = Game.fbm(5, 5, 4, 43);
+        const mr = Game.image((x, y, i) => {
+            const rust = Game.smoothstep(0.6, 0.74, patina[i]);
+            return [0, Game.mix(0.18 + 0.35 * brush[i], 0.95, rust) * 255, (1 - rust) * 255];
+        });
+        // OCCLUSION MAP for the brick: red = how much of the surrounding light reaches the pixel. Dark in the sunken mortar.
+        const h = by('brick').height;
+        const occlusion = Game.image((x, y, i) => { const o = (0.12 + 0.88 * Game.smoothstep(0.12, 0.7, h[i])) * 255; return [o, o, o]; });
+        // A LEADED WINDOW, with real alpha: diamond panes of tinted glass (alpha 0.35) between lead bars (alpha 1).
+        const P = 128, bar = 7, tints = ['#9cc6e8', '#e8c47a', '#a8d8a0', '#c8a8e0'].map(Game.rgb);
+        const window = Game.imageRGBA((x, y) => {
+            const a = (x + y) % P, b = (x - y + Game.S) % P, edge = Math.min(x, y, Game.S - 1 - x, Game.S - 1 - y);
+            if (Math.min(a, P - a) < bar || Math.min(b, P - b) < bar || edge < 14) return [52, 54, 62, 255];
+            const c = tints[Math.floor(Game.hash(Math.floor((x + y) / P), Math.floor((x - y + Game.S) / P), 71) * tints.length)];
+            return [c[0], c[1], c[2], 90];
+        });
+        return { mr, occlusion, window };
+    }
+
+    // ---- the materials: each paint method returns { albedo, height, normal, emissive, roughness, metallic } -----------------
+    //      plus, where it applies: scrollLayers (WATER), procedural + proceduralParams (MOLTEN), and the CPU lava's animation
+    //      state (lava, heightPreview). Missing layers are null.
 
     static paintBrick() {
         const S = Game.S;
@@ -286,8 +360,68 @@ class Game {
         return { albedo, height, normal: Game.normalMap(height, 3), emissive: null, roughness: 0.35, metallic: 1 }; // metallic is per LAYER (rule 6)
     }
 
-    // The lava is the one ANIMATED material: a molten surface under floating crust plates. paintLava() builds what the animation
-    // reads (see lavaFrame) and paints frame 0 through it, so the first upload and every later frame are the same picture.
+    // WATER: a MOVING material that costs nothing per frame (rule 7). It is painted ONCE, like brick or steel; what makes it move is
+    // its scrollLayers (returned here, passed to setMaterialProperties in _buildTextureSet). The GPU reads it three times, each copy
+    // sliding its own way, and averages them: the ripples cross and the sun's highlight shimmers on the normal map. Everything
+    // here wraps at the tile edge, which is what lets a slide go on forever without a seam.
+    static paintWater() {
+        const S = Game.S, TAU = Math.PI * 2, a = Game.fbm(4, 4, 4, 61), b = Game.fbm(8, 3, 3, 62), chop = Game.fbm(8, 8, 3, 63);
+        const height = Game.field((x, y, i) => 0.55 * (0.5 + 0.5 * Math.sin((x / S * 6 + a[i] * 3) * TAU) * Math.sin((y / S * 5 + b[i] * 2) * TAU)) + 0.45 * chop[i]);
+        const deep = Game.rgb('#0e3a4a'), shallow = Game.rgb('#3a8f96');
+        const albedo = Game.image((x, y, i) => [0, 1, 2].map((k) => Game.mix(deep[k], shallow[k], height[i])));
+        return { albedo, height, normal: Game.normalMap(height, 2), emissive: null, roughness: 0.08, metallic: 0,
+            scrollLayers: [[0.05, 0.02], [-0.07, 0.035], [0.04, -0.08]] };   // texture repeats per second (rule 7)
+    }
+
+    // MOLTEN: a PROCEDURAL material (rule 7). Nothing here is the picture: the GPU computes it every frame from MOLTEN_GLSL
+    // (registered in _buildTextureSet). The material still needs an albedo layer, because triangles find their material by
+    // it; a flat dark stand-in is enough, its pixels are never read.
+    static paintMolten() {
+        const albedo = Game.image(() => [40, 30, 26]);
+        return { albedo, height: null, normal: null, emissive: null, roughness: 0.8, metallic: 0, procedural: 'molten', proceduralParams: [6, 1, 0] };
+    }
+    // The GLSL. Helpers first (prefixed molten_ to keep their names unique in the shader), then the body that fills albedo,
+    // normal (tangent space) and emissive from uv, time t and the parameters p = (plates per tile, speed, unused).
+    // Plates are cells around drifting centres; where the nearest and second-nearest centres are about equally far is a
+    // border between plates: a glowing crack. Every lookup wraps at the tile edge, so it tiles like a texture. The bumps
+    // come from the height at two neighbouring points (the GPU version of Game.normalMap).
+    static MOLTEN_HELPERS = `
+    float molten_hash(vec2 c) { return fract(sin(dot(c, vec2(127.1, 311.7))) * 43758.5453); }
+    vec2 molten_hash2(vec2 c) { return vec2(molten_hash(c), molten_hash(c + 17.31)); }
+    float molten_noise(vec2 x, float n) {
+        vec2 i = floor(x), f = fract(x); f = f * f * (3.0 - 2.0 * f);
+        float a = molten_hash(mod(i, n)), b = molten_hash(mod(i + vec2(1.0, 0.0), n));
+        float c = molten_hash(mod(i + vec2(0.0, 1.0), n)), d = molten_hash(mod(i + vec2(1.0, 1.0), n));
+        return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+    }
+    vec3 molten_field(vec2 uv, float t, float n) {        // (crack, turbulence, grain)
+        vec2 x = uv * n, cell = floor(x);
+        float f1 = 9.0, f2 = 9.0;
+        for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) {
+            vec2 g = cell + vec2(float(i), float(j)), h = molten_hash2(mod(g, n));
+            vec2 centre = g + 0.5 + 0.38 * sin(t * (0.25 + 0.2 * h) + 6.2831 * h);   // each plate drifts on its own slow orbit
+            float d = length(centre - x);
+            if (d < f1) { f2 = f1; f1 = d; } else if (d < f2) f2 = d;
+        }
+        float turb = molten_noise(uv * 4.0 + vec2(t * 0.05, -t * 0.03), 4.0), grain = molten_noise(uv * 40.0, 40.0);
+        return vec3(1.0 - smoothstep(0.02, 0.16 + 0.1 * turb, f2 - f1), turb, grain);
+    }
+    float molten_height(vec3 F) { return (1.0 - F.x) * (0.6 + 0.3 * F.z); }
+`;
+    static MOLTEN_GLSL = `
+        float n = p.x > 0.0 ? p.x : 6.0, tt = t * (p.y > 0.0 ? p.y : 1.0), e = 1.0 / 512.0;
+        vec3 F = molten_field(uv, tt, n);
+        float h0 = molten_height(F);
+        float hx = molten_height(molten_field(uv + vec2(e, 0.0), tt, n)), hy = molten_height(molten_field(uv + vec2(0.0, e), tt, n));
+        normal = normalize(vec3(-(hx - h0) * 24.0, (hy - h0) * 24.0, 1.0));
+        float hot = min(1.0, F.x * (0.75 + 0.5 * F.y)), c = (25.0 + 30.0 * F.z) / 255.0;
+        albedo.rgb = vec3(mix(c, 1.0, hot), mix(c * 0.85, 120.0 / 255.0, hot), mix(c * 0.8, 30.0 / 255.0, hot));
+        emissive = vec3(hot, (110.0 + 90.0 * F.y) / 255.0 * hot * hot, 20.0 / 255.0 * hot * hot * hot);
+`;
+
+    // LAVA, the REPAINTED moving material (rule 7, CPU): a molten surface under floating crust plates. paintLava() builds what
+    // the animation reads (see lavaFrame) and paints frame 0 through it, so the first upload and every later frame are the same
+    // picture. Compare MOLTEN above, which gets the same kind of motion with no CPU work.
     static paintLava() {
         const S = Game.S, N = S / 2, G = 5, R = Game.rng(51), cells = G * G;
         // Everything is computed at N x N (a quarter of the pixels) and written out doubled: the crack edges are soft ramps many
@@ -445,6 +579,11 @@ class Game {
                 emissive: m.emissive ? addLayer(m.name + ':emissive', m.emissive) : -1
             };
         }
+        this.layers.extras = {
+            mr: addLayer('steel:metallicRoughness', this.extras.mr),
+            occlusion: addLayer('brick:occlusion', this.extras.occlusion),
+            window: addLayer('window', this.extras.window)
+        };
         this.textureSet = new TextureSet(this.renderer3D.gl);
         // ASYNC: wait for it before building objects that use the set (_boot does). Uploads every canvas as one layer of the array.
         await this.textureSet.loadFromModel({ textures, textureMetadata, triangles: [] });
@@ -452,7 +591,11 @@ class Game {
         // Rule 6: roughness / metallic / ior / transmission per layer. They are keyed by the layer's NAME (not its index) and only the
         // ALBEDO layer matters (triangles point the shader at their albedo layer). Change one later? Call update... again.
         // (setMaterialProperties names its first parameter `textureIndex`, but the lookup is by NAME: pass the name you gave in textureMetadata.)
-        for (const m of this.materials) this.textureSet.setMaterialProperties(m.name, { roughness: m.roughness, metallic: m.metallic, ior: 1.5, transmission: 0 });
+        // Rule 7: scrollLayers (only WATER has them) make a material slide on the GPU; procedural (only MOLTEN) computes it on the GPU.
+        // Register a procedural material's code BEFORE pointing a material at it.
+        if (!ShaderRegistry.for('material').has('molten')) ShaderRegistry.for('material').register('molten', { getHelpers: () => Game.MOLTEN_HELPERS, getGLSL: () => Game.MOLTEN_GLSL });
+        for (const m of this.materials) this.textureSet.setMaterialProperties(m.name, { roughness: m.roughness, metallic: m.metallic, ior: 1.5, transmission: 0,
+            scrollLayers: m.scrollLayers, procedural: m.procedural, proceduralParams: m.proceduralParams });
         this.textureSet.updateMaterialPropertiesTexture();
     }
 
@@ -484,8 +627,12 @@ class Game {
      *
      * That last line is the #1 cause of normal maps that look inverted (bumps look like dents, light seems to come from the wrong
      * side). Game.surface() checks it and flips u when the parametrization is mirrored, so any (u, v) function you hand it comes out right.
+     *
+     * `look` is what the triangles look like (rule 3), in either of the two ways:
+     *     a Material                  every triangle gets  t.material = look  (they all share it)
+     *     a plain object of fields    copied onto every triangle:  { textureIndex: 4, normalMapIndex: 5, roughness: 0.3 }
      * ========================================================================================================================== */
-    static surface(point, outward, nu, nv, layers, { uRepeat = 1, vRepeat = 1, color = '#ffffff' } = {}) {
+    static surface(point, outward, nu, nv, look, { uRepeat = 1, vRepeat = 1, color = '#ffffff' } = {}) {
         const e = 1e-4;
         const probe = (u, v) => {
             const p = point(u, v), vSafe = Math.min(1 - 1e-3, Math.max(1e-3, v)); // a sphere's pole has no tangent: measure just beside it
@@ -513,7 +660,8 @@ class Game {
             t.uvs = [A.uv, B.uv, C.uv];
             t.vertexNormals = [A.n, B.n, C.n];
             t.tangents = [A.t, B.t, C.t];
-            t.material = { useTexture: true, textureIndex: layers.albedo, normalMapIndex: layers.normal, emissiveMapIndex: layers.emissive }; // rule 3
+            if (look instanceof Material) t.material = look;   // rule 3b: share one Material
+            else Object.assign(t, look);                       // rule 3a: fields on the triangle itself
             triangles.push(t);
         };
         for (let j = 0; j < nv; j++) {
@@ -527,36 +675,55 @@ class Game {
     }
 
     // A flat rectangle facing `normal`; uDir is the way the image's +x runs. `tile` = meters one copy of the texture covers.
-    static plane(center, normal, uDir, w, h, layers, tile = 1, color = '#ffffff') {
+    static plane(center, normal, uDir, w, h, look, tile = 1, color = '#ffffff') {
         const vDir = uDir.cross(normal); // v runs down the image, so this is the direction the image's -y runs
-        return Game.surface((u, v) => center.add(uDir.mult((u - 0.5) * w)).add(vDir.mult((v - 0.5) * h)), () => normal, 1, 1, layers, { uRepeat: w / tile, vRepeat: h / tile, color });
+        return Game.surface((u, v) => center.add(uDir.mult((u - 0.5) * w)).add(vDir.mult((v - 0.5) * h)), () => normal, 1, 1, look, { uRepeat: w / tile, vRepeat: h / tile, color });
     }
-    static box(w, h, d, layers, tile = 1) {
+    static box(w, h, d, look, tile = 1, color = '#ffffff') {
         const X = new Vector3(1, 0, 0), Y = new Vector3(0, 1, 0), Z = new Vector3(0, 0, 1);
         const faces = [ // [outward normal, direction image-right runs, width, height, distance from center]
             [Z, X, w, h, d / 2], [Z.mult(-1), X.mult(-1), w, h, d / 2],
             [X, Z.mult(-1), d, h, w / 2], [X.mult(-1), Z, d, h, w / 2],
             [Y, X, w, d, h / 2], [Y.mult(-1), X, w, d, h / 2]
         ];
-        return faces.flatMap(([n, right, fw, fh, dist]) => Game.plane(n.mult(dist), n, right, fw, fh, layers, tile));
+        return faces.flatMap(([n, right, fw, fh, dist]) => Game.plane(n.mult(dist), n, right, fw, fh, look, tile, color));
     }
     // A UV sphere maps u around the circumference and v pole to pole, so one full texture covers an area twice as wide as it is
     // tall: it stretches 2:1 (the UV GRID exhibit shows it) and pinches at the poles. Pick uRepeat to fit the circumference
     // (2 * pi * r / tile) and keep it a whole number, or the seam where u wraps shows.
-    static sphere(r, layers, uRepeat, vRepeat) {
+    static sphere(r, look, uRepeat, vRepeat, color = '#ffffff') {
         const P = (u, v) => new Vector3(Math.cos(u * 2 * Math.PI) * Math.sin(v * Math.PI), Math.cos(v * Math.PI), -Math.sin(u * 2 * Math.PI) * Math.sin(v * Math.PI));
-        return Game.surface((u, v) => P(u, v).mult(r), (p) => p.normalize(), 64, 40, layers, { uRepeat, vRepeat });
+        return Game.surface((u, v) => P(u, v).mult(r), (p) => p.normalize(), 64, 40, look, { uRepeat, vRepeat, color });
     }
-    static torus(R, r, layers, uRepeat, vRepeat) {
+    static torus(R, r, look, uRepeat, vRepeat, color = '#ffffff') {
         const ring = (u) => new Vector3(Math.cos(u * 2 * Math.PI), 0, -Math.sin(u * 2 * Math.PI));
         return Game.surface(
             (u, v) => ring(u).mult(R + r * Math.cos(v * 2 * Math.PI)).add(new Vector3(0, r * Math.sin(v * 2 * Math.PI), 0)),
-            (p, u) => p.sub(ring(u).mult(R)).normalize(), 72, 36, layers, { uRepeat, vRepeat });
+            (p, u) => p.sub(ring(u).mult(R)).normalize(), 72, 36, look, { uRepeat, vRepeat, color });
     }
 
     /* ============================================================================================================================
-     * 4 + 5. THE SCENE AND THE GAME
+     * 4 + 5. THE SCENES AND THE GAME
+     *
+     * Two scenes, switched with the buttons at the bottom: TEXTURES (how pixels get onto a surface) and MATERIALS (everything a
+     * surface can do with them). A scene is just { objects, exhibits, camera }: action_draw renders the current one's objects.
      * ========================================================================================================================== */
+    // THE BACKGROUND AND THE TIME OF DAY. The engine draws the sky (skyrenderer3D.js) behind everything, and shiny surfaces
+    // reflect that same sky, so what you see behind an object always matches what it mirrors. Ways to pick it, easiest first:
+    //   1. Say nothing: the engine's sky is drawn, made from the lighting profile's ambient colours (light blue by default).
+    //   2. `timeOfDay: "day" | "dusk" | "night"` in the lighting profile: a ready-made look, sun, ambient light and sky that
+    //      belong together (at night the sun is a dim, cool moon). Anything else in the same profile overrides its parts:
+    //      { timeOfDay: "dusk", sun: { intensity: 3 } } is dusk with a brighter sun. This demo starts at "day"; the MATERIALS
+    //      panel's Time of day button switches it live (_nextTimeOfDay).
+    //   3. `sky: "day" | "dusk" | "night"`: only the ready-made sky, your own sun and ambient.
+    //   4. `sky: { top, horizon, ground, intensity, glow, glowColor }`: your own sky (linear colours; left-out ones come from
+    //      the ambient colours). Ember Keep (demos/platformer/keep_level.js) sets its dusk this way.
+    //   5. A flat colour instead: pass `clearColor` to render() and set no sky, or set `sky: { visible: false }`. Shiny things
+    //      still reflect a sky then; only the backdrop is flat.
+    // Here the profile sets a sky (through timeOfDay) AND action_draw passes a clearColor: the sky wins, because a sky the
+    // profile sets is always drawn unless it says visible: false. The clearColor only shows when the panel's toggle hides the sky.
+    static TIMES_OF_DAY = ['day', 'dusk', 'night'];
+
     constructor(canvases, input, audio) {
         this.input = input;
         this.canvases = canvases;
@@ -567,14 +734,14 @@ class Game {
         this.camera.fov = Math.PI * 0.36;
         this.camera.near = 0.1;
         this.camera.far = 400;
-        this.renderer3D.applyLightingProfile({ autoFit: true, sun: { elevation: 24, azimuth: 250, intensity: 3.0 }, range: 45, ambient: 0.8 });
+        this.renderer3D.applyLightingProfile({ timeOfDay: 'day', autoFit: true, sun: { elevation: 24, azimuth: 250, intensity: 3.0 }, range: 45, ambient: 0.8 });
 
-        this.yaw = 0.0; this.pitch = 0.4; this.dist = 10.5;      // orbit camera
         this.sunAzimuth = 250; this.animateSun = true; this.torchOn = true; this.time = 0;
         this.inspected = 0;                                      // index into this.materials
         this.filtering = false;
         this.animateLava = true;
         this.lavaClock = 0;
+        this.sharedLook = 0;                                     // index into Game.SHARED_LOOKS
 
         this.ui = new ActionUI(canvases, input);
         // Let the first frame ("painting...") reach the screen, then paint (about a second of CPU work).
@@ -586,87 +753,336 @@ class Game {
         this.materials = Game.MATERIALS.map((m) => ({ ...m, ...m.paint() }));
         for (const m of this.materials) if (m.height) m.heightPreview = Game.heightImage(m.height);
         this.lava = this.materials.find((m) => m.name === 'lava');
+        this.extras = Game.paintExtras(this.materials);
         await this._buildTextureSet();
         this._setFiltering(true);
-        this._buildScene();
+        this.scenes = { textures: this._buildTextureScene(), materials: this._buildMaterialScene() };
+        this._buildTorch();
         this._buildUI();
+        this._setScene('textures');
         this.ready = true;
     }
 
-    // ---- 4. the scene ------------------------------------------------------------------------------------------------------
-    _buildScene() {
-        const L = (name, withNormalMap = true) => ({ ...this.layers[name], normal: withNormalMap ? this.layers[name].normal : -1 }); // -1 = no normal map
-        const V = (x, y, z) => new Vector3(x, y, z);
-        this.objects = [];
+    // ---- 4a. the TEXTURES scene: every look here is set as fields on the triangles (rule 3a) -----------------------------------
+    _buildTextureScene() {
+        // textureIndex / normalMapIndex / emissiveMapIndex are LAYER numbers (rule 2); -1 = none. Roughness and metallic come from the
+        // layer's setMaterialProperties (rule 6), because these triangles don't set their own.
+        const L = (name, withNormalMap = true) => {
+            const l = this.layers[name];
+            return { textureIndex: l.albedo, normalMapIndex: withNormalMap ? l.normal : -1, emissiveMapIndex: l.emissive };
+        };
+        const V = (x, y, z) => new Vector3(x, y, z), objects = [];
+        const show = (label, x, z, top, name, triangles, y) => ({ label, x, z, top, object: this._add(objects, name, triangles, V(x, y, z)) });
 
         // The floor reuses the cobble layers; a grey triangle color darkens it (color x texture) so the exhibits stand out.
-        this._add('floor', Game.plane(V(0, 0, 0), V(0, 1, 0), V(1, 0, 0), 90, 90, L('cobble'), 1, '#8a8a98'), V(0, 0, 0));
-        this.exhibits = [
+        this._add(objects, 'floor', Game.plane(V(0, 0, 0), V(0, 1, 0), V(1, 0, 0), 90, 90, L('cobble'), 1, '#8a8a98'), V(0, 0, 0));
+        const exhibits = [
             // front row: the same brick wall twice, without and with its normal map (normalMapIndex -1 = none). Same light, same
             // everything else: move the sun or the point light and only the right-hand wall reacts.
-            this._show('BRICK: albedo only', -2.0, 1.6, 1.8, 'brick-flat', Game.box(2.6, 1.8, 0.4, L('brick', false), 1), 0.9),
-            this._show('BRICK: + normal map', 1.2, 1.6, 1.8, 'brick-bump', Game.box(2.6, 1.8, 0.4, L('brick'), 1), 0.9),
+            show('BRICK: albedo only', -2.0, 1.6, 1.8, 'brick-flat', Game.box(2.6, 1.8, 0.4, L('brick', false), 1), 0.9),
+            show('BRICK: + normal map', 1.2, 1.6, 1.8, 'brick-bump', Game.box(2.6, 1.8, 0.4, L('brick'), 1), 0.9),
             // back row: one material per shape. Repeats are sized so one copy of a texture covers about one meter (uRepeat = size / tile).
             // COBBLE and WOOD PLANKS: tiling. STEEL: metallic is per LAYER, so the Metallic slider changes every steel pixel at once.
-            // LAVA: an emissive layer, and an ANIMATED material: its crust plates drift and its cracks open and close, so all three layers are repainted and re-uploaded up to 24 times a second (_updateLava). UV GRID: a debug texture, use one whenever UVs look wrong.
-            this._show('COBBLE', -6.0, -3.0, 2.2, 'cobble-ball', Game.sphere(1.1, L('cobble'), 7, 3), 1.1),
-            this._show('WOOD PLANKS', -3.0, -3.0, 1.8, 'crate', Game.box(1.8, 1.8, 1.8, L('planks'), 0.9), 0.9),
-            this._show('STEEL', 0.0, -3.0, 2.5, 'torus', Game.torus(0.95, 0.4, L('metal'), 6, 2), 1.45),
-            this._show('LAVA', 3.0, -3.0, 2.2, 'lava-ball', Game.sphere(1.1, L('lava'), 4, 2), 1.1),
-            this._show('UV GRID', 6.0, -3.0, 2.2, 'uv-ball', Game.sphere(1.1, L('uvgrid'), 1, 1), 1.1)
+            // LAVA: an emissive layer, and the CPU way to animate (rule 7): its crust plates drift and its cracks open and close, so all
+            // three layers are repainted and re-uploaded up to 24 times a second (_updateLava). UV GRID: a debug texture, use one whenever UVs look wrong.
+            show('COBBLE', -6.0, -3.0, 2.2, 'cobble-ball', Game.sphere(1.1, L('cobble'), 7, 3), 1.1),
+            show('WOOD PLANKS', -3.0, -3.0, 1.8, 'crate', Game.box(1.8, 1.8, 1.8, L('planks'), 0.9), 0.9),
+            show('STEEL', 0.0, -3.0, 2.5, 'torus', Game.torus(0.95, 0.4, L('metal'), 6, 2), 1.45),
+            show('LAVA', 3.0, -3.0, 2.2, 'lava-ball', Game.sphere(1.1, L('lava'), 4, 2), 1.1),
+            show('UV GRID', 6.0, -3.0, 2.2, 'uv-ball', Game.sphere(1.1, L('uvgrid'), 1, 1), 1.1),
+            // WATER: painted once, moved by its scrollLayers (rule 7): free on the GPU, unlike the lava's repaint.
+            show('WATER: scroll layers', -0.4, 4.4, 0.9, 'water-pool', Game.box(2.6, 0.12, 1.8, L('water'), 1), 0.12),
+            // LAVA (GPU): computed in the shader every frame (rule 7): its plates drift like LAVA's with no repainting.
+            show('LAVA (GPU): procedural', 2.4, 4.0, 1.8, 'molten-ball', Game.sphere(0.8, L('molten'), 2, 1), 0.8)
         ];
-        this.torus = this.exhibits[4].object;
+        this.torus = exhibits[4].object;
         this.torus.rotationX = 1.0;
-        this.exhibits[3].object.rotationY = 0.45;
-        this.exhibits[6].object.rotationY = Math.PI / 2; // the texture's center (the F) sits on the sphere's -x side: turn it to face the camera
-
-        // A point light that wanders past the exhibits: moving light is what makes a normal map visible.
-        this.torch = this.renderer3D.lightManager.createPointLight(V(0, 1.2, 3), V(1.0, 0.62, 0.3), Game.TORCH, 7, false);
+        this.torus.alpha = 0.5;        // rule 8: the whole object half see-through (you see the far side of the ring through the near side)
+        exhibits[3].object.rotationY = 0.45;
+        exhibits[6].object.rotationY = Math.PI / 2; // the texture's center (the F) sits on the sphere's -x side: turn it to face the camera
+        return { objects, exhibits, target: V(0, 0.9, -0.6), yaw: 0, pitch: 0.4, dist: 10.5 };
     }
 
-    // One exhibit: an object in the scene plus the label that floats above it.
-    _show(label, x, z, top, name, triangles, y) {
-        return { label, x, z, top, object: this._add(name, triangles, new Vector3(x, y, z)) };
+    // ---- 4b. the MATERIALS scene: one exhibit per feature, in a line, most of them as a pair: LEFT without, RIGHT with --------
+    // The ◀ ▶ buttons walk the camera from exhibit to exhibit (this.scene.stops).
+    // Most looks here are Materials (rule 3b): `new Material({...})` once, handed to every triangle of the shape. A few use fields
+    // on the triangles instead (rule 3a), to show the two ways side by side: anything a Material can say, a triangle can say too.
+    // A Material has no colour of its own: the colour comes from the triangle (its `color`, or `vertexColors`) times the texture.
+    _buildMaterialScene() {
+        const V = (x, y, z) => new Vector3(x, y, z), X = this.layers, objects = [], exhibits = [], stops = [];
+        const GAP = 5.5;                                          // meters between exhibits
+        let c = 0;                                                // the current exhibit's x
+        const stop = (title, top) => { c = stops.length * GAP; stops.push({ title, x: c }); exhibits.push({ label: title, x: c, z: 0, top }); };
+        const add = (name, triangles, pos) => this._add(objects, name, triangles, pos);
+        const tag = (text, x, z, top) => exhibits.push({ label: text, x, z, top, small: true });   // the small "without / with" tags
+        const pair = (top, a = 'without', b = 'with') => { tag(a, c - 0.8, 0, top); tag(b, c + 0.8, 0, top); };
+        const tex = (name) => ({ textureIndex: X[name].albedo, normalMapIndex: X[name].normal });
+
+
+
+        // METALLIC x ROUGHNESS: the two numbers every surface has. Front row plastic (metallic 0), back row metal (metallic 1);
+        // roughness 0 (mirror) on the left to 1 (chalk) on the right. What they reflect is the sky (see THE BACKGROUND AND THE TIME OF DAY).
+        stop('METALLIC x ROUGHNESS', 1.5);
+        [0, 0.25, 0.5, 0.75, 1].forEach((r, i) => {
+            add('plastic' + i, Game.sphere(0.45, new Material({ metallic: 0, roughness: r }), 1, 1, '#c8322c'), V(c - 2.2 + i * 1.1, 0.45, 0.7));
+            add('gold' + i, Game.sphere(0.45, new Material({ metallic: 1, roughness: r }), 1, 1, '#e8b24a'), V(c - 2.2 + i * 1.1, 0.45, -0.7));
+        });
+        tag('rough 0', c - 2.2, 0.7, 1.0); tag('rough 1', c + 2.2, 0.7, 1.0); tag('metal (back)', c, -0.7, 1.05);
+
+        // CLEARCOAT: a clear varnish over the surface, with its own roughness: a dull red under a glassy coat (car paint).
+        stop('CLEARCOAT', 1.75); pair(1.35);
+        const paint = { metallic: 0, roughness: 0.55 };
+        this.coat = new Material({ ...paint, clearcoat: { factor: 1, roughnessFactor: 0.04 } });
+        add('paint', Game.sphere(0.6, new Material(paint), 1, 1, '#a3161a'), V(c - 0.8, 0.6, 0));
+        add('paint-coat', Game.sphere(0.6, this.coat, 1, 1, '#a3161a'), V(c + 0.8, 0.6, 0));
+
+        // SHEEN: a soft glow at grazing angles, the way light catches the fibres of velvet or felt.
+        stop('SHEEN', 1.2); pair(0.8);
+        this.velvet = new Material({ metallic: 0, roughness: 1, sheen: { colorFactor: [0.9, 0.55, 1], roughnessFactor: 0.35 } });
+        add('cloth', Game.torus(0.45, 0.22, new Material({ metallic: 0, roughness: 1 }), 1, 1, '#3a1050'), V(c - 0.8, 0.22, 0));
+        add('velvet', Game.torus(0.45, 0.22, this.velvet, 1, 1, '#3a1050'), V(c + 0.8, 0.22, 0));
+
+        // GLOW: emissive is light the surface gives off (linear RGB). emissiveStrength multiplies it, so it can go past 1.
+        stop('GLOW', 1.6); pair(1.15, 'strength 1', 'strength 4');
+        const glow = (k) => new Material({ roughness: 0.6, emissive: [0.22, 0.07, 0.015], emissiveStrength: k });
+        add('glow-1', Game.box(0.8, 0.8, 0.8, glow(1), 1, '#202020'), V(c - 0.8, 0.4, 0));
+        add('glow-4', Game.box(0.8, 0.8, 0.8, glow(4), 1, '#202020'), V(c + 0.8, 0.4, 0));
+
+        // VERTEX COLOURS: a colour per corner instead of one per triangle, blended across it. Set as a TRIANGLE field (rule 3a):
+        // t.vertexColors = [{ r, g, b }, x 3] (sRGB 0..1). Here each corner is coloured by the way it faces.
+        stop('VERTEX COLOURS', 1.75);
+        const rainbow = Game.sphere(0.7, { metallic: 0, roughness: 0.45 }, 1, 1);
+        for (const t of rainbow) t.vertexColors = t.vertexNormals.map((n) => ({ r: 0.5 + 0.5 * n.x, g: 0.5 + 0.5 * n.y, b: 0.5 + 0.5 * n.z }));
+        add('rainbow', rainbow, V(c, 0.7, 0));
+
+        // METALLIC-ROUGHNESS MAP: roughness and metallic per PIXEL, from a texture (green = roughness, blue = metallic; each
+        // multiplies the Material's number). The same steel: on the right, the rust is rough and not metal, the bare steel shines.
+        stop('METALLIC-ROUGHNESS MAP', 1.95); pair(1.5);
+        const steel = { ...tex('metal'), metallic: 1, roughness: 0.35 };
+        const steelA = add('steel', Game.box(1.2, 1.2, 1.2, new Material(steel), 1.2), V(c - 0.9, 0.6, 0));
+        const steelB = add('steel-mr', Game.box(1.2, 1.2, 1.2, new Material({ ...steel, roughness: 1, metallicRoughnessMapIndex: X.extras.mr }), 1.2), V(c + 0.9, 0.6, 0));
+        steelA.rotationY = steelB.rotationY = 0.6;
+
+        // OCCLUSION MAP: how much of the surrounding light reaches each pixel (red channel). It darkens the ambient light and the
+        // reflections in the cracks, not the sun: turn the sun and watch the mortar stay dark only where light can't reach.
+        stop('OCCLUSION MAP', 1.85); pair(1.4);
+        const brick = { ...tex('brick'), metallic: 0, roughness: 0.85 };
+        add('brick', Game.box(1.4, 1.1, 0.35, new Material(brick), 1), V(c - 0.8, 0.55, 0));
+        add('brick-ao', Game.box(1.4, 1.1, 0.35, new Material({ ...brick, occlusionMapIndex: X.extras.occlusion, occlusionStrength: 1 }), 1), V(c + 0.8, 0.55, 0));
+
+        // ALPHA MODES: one window texture whose glass has alpha 0.35 and whose lead has alpha 1, drawn three ways.
+        //   MASK:   below alphaCutoff (0.5) is a hole, in the shadow too.     BLEND: see-through, tinted by the glass.
+        //   OPAQUE: alpha is ignored.     All three are doubleSided, so they look the same from behind.
+        stop('ALPHA MODES', 2.1);
+        ['MASK', 'BLEND', 'OPAQUE'].forEach((mode, i) => {
+            const glass = new Material({ textureIndex: X.extras.window, alphaMode: mode, alphaCutoff: 0.5, doubleSided: true, metallic: 0, roughness: 0.2 });
+            add('window-' + mode, Game.plane(V(0, 0, 0), V(0, 0, 1), V(1, 0, 0), 1.4, 1.4, glass, 1.4), V(c - 1.6 + i * 1.6, 0.8, 0));
+            tag(mode, c - 1.6 + i * 1.6, 0, 1.7);
+        });
+
+        // SHADOWS: every surface casts one, and a texture's alpha decides where. A plain pale patch so they read: a solid post,
+        // a MASK window (its shadow has the holes of its glass panes) and a BLEND window.
+        // They stand at the front of the patch: with the sun behind the camera their shadows fall back across it.
+        // Only MASK cuts holes in a shadow. BLEND (and OPAQUE) cast a full, solid one: the engine has no see-through or coloured
+        // shadows, so glass shadows like a wall.
+        stop('SHADOWS', 2.1);
+        add('shadow-patch', Game.plane(V(0, 0, 0), V(0, 1, 0), V(1, 0, 0), 6.4, 5.4, new Material({ metallic: 0, roughness: 0.9 }), 1, '#d9d6cc'), V(c - 0.6, 0.01, -1.3));
+        add('post', Game.box(0.35, 1.5, 0.35, new Material({ metallic: 0, roughness: 0.8 }), 1, '#8a6a4a'), V(c - 1.6, 0.75, 1.1));
+        ['MASK', 'BLEND'].forEach((mode, i) => {
+            const glass = new Material({ textureIndex: X.extras.window, alphaMode: mode, alphaCutoff: 0.5, doubleSided: true, metallic: 0, roughness: 0.2 });
+            add('shadow-window-' + mode, Game.plane(V(0, 0, 0), V(0, 0, 1), V(1, 0, 0), 1.4, 1.4, glass, 1.4), V(c + 0.1 + i * 1.7, 0.85, 1.1));
+        });
+        tag('solid', c - 1.6, 1.1, 1.7); tag('MASK', c + 0.1, 1.1, 1.75); tag('BLEND', c + 1.8, 1.1, 1.75);
+
+        // DOUBLE-SIDED: a single sheet is only drawn from its front. Orbit behind these two: only the right one is still there
+        // (and its F reads mirrored, as the back of a sheet should). Triangle fields again: { doubleSided: true }.
+        stop('DOUBLE-SIDED (orbit behind)', 2.0); tag('one side', c - 0.7, 0, 1.55); tag('both', c + 0.7, 0, 1.55);
+        add('banner', Game.plane(V(0, 0, 0), V(0, 0, 1), V(1, 0, 0), 1.2, 1.2, { textureIndex: X.uvgrid.albedo }, 1.2), V(c - 0.7, 0.75, 0));
+        add('banner-2', Game.plane(V(0, 0, 0), V(0, 0, 1), V(1, 0, 0), 1.2, 1.2, { textureIndex: X.uvgrid.albedo, doubleSided: true }, 1.2), V(c + 0.7, 0.75, 0));
+
+        // SPECULAR OCCLUSION: the engine reflects only the sky, never the scenery. Water among hills and trees would mirror mostly
+        // dark land, so specularOcclusion (0..1) says how much of the sky the surroundings hide. Same water, 0 and 0.7.
+        stop('SPECULAR OCCLUSION', 0.9); tag('0', c - 1, 0, 0.45); tag('0.7', c + 1, 0, 0.45);
+        const water = { ...tex('water'), metallic: 0, roughness: 0.08, ior: 1.33, scrollLayers: [[0.05, 0.02], [-0.07, 0.035], [0.04, -0.08]] };
+        this.poolOccluded = new Material({ ...water, specularOcclusion: 0.7 });
+        add('pool', Game.box(1.8, 0.12, 1.4, new Material(water), 1), V(c - 1, 0.06, 0));
+        add('pool-occluded', Game.box(1.8, 0.12, 1.4, this.poolOccluded, 1), V(c + 1, 0.06, 0));
+
+        // TEXTURE TRANSFORMS: move, turn or scale a texture without touching the UVs. Per texture slot (base, normal,
+        // metallicRoughness, occlusion, emissive): { offset: [u, v], rotation: radians, scale: [u, v] }.
+        stop('TEXTURE TRANSFORMS', 1.95);
+        const grid = (tt) => new Material({ textureIndex: X.uvgrid.albedo, metallic: 0, roughness: 0.8, textureTransforms: tt });
+        [[null, 'as is'], [{ base: { offset: [0.5, 0] } }, 'offset'], [{ base: { rotation: Math.PI / 4 } }, 'rotation'], [{ base: { scale: [2, 2] } }, 'scale']].forEach(([tt, name], i) => {
+            add('tt' + i, Game.plane(V(0, 0, 0), V(0, 0, 1), V(1, 0, 0), 1.2, 1.2, grid(tt), 1.2), V(c - 2.25 + i * 1.5, 0.75, 0));
+            tag(name, c - 2.25 + i * 1.5, 0, 1.55);
+        });
+
+        // SECOND UV SET: a triangle can carry two sets of UVs (t.uvs and t.uvs1), and each texture picks one with texCoord.
+        // Models use it for a separate unwrap, e.g. decals or baked lighting. Both sheets have the same two sets (the second is
+        // the first turned a quarter turn); the right one's texture reads set 1.
+        stop('SECOND UV SET', 1.95); tag('set 0', c - 0.8, 0, 1.55); tag('set 1', c + 0.8, 0, 1.55);
+        const twoSets = (look) => {
+            const tris = Game.plane(V(0, 0, 0), V(0, 0, 1), V(1, 0, 0), 1.2, 1.2, look, 1.2);
+            for (const t of tris) t.uvs1 = t.uvs.map((p) => ({ u: p.v, v: 1 - p.u }));
+            return tris;
+        };
+        add('uv0', twoSets(new Material({ textureIndex: X.uvgrid.albedo })), V(c - 0.8, 0.75, 0));
+        add('uv1', twoSets(new Material({ textureIndex: X.uvgrid.albedo, textureTransforms: { base: { texCoord: 1 } } })), V(c + 0.8, 0.75, 0));
+
+        // SHARED MATERIAL vs TRIANGLE FIELDS: the five orbs on the left share ONE Material. The button changes it, calls
+        // material.changed(), and all five follow at once. The orb on the right says the same thing with fields on its own
+        // triangles, so it stays as it was. Use a Material for a look several things share or that changes while the game runs;
+        // triangle fields for one-offs.
+        stop('SHARED MATERIAL vs TRIANGLE FIELDS', 1.3); tag('one Material, 5 orbs', c - 0.6, 0, 0.9); tag('own fields', c + 2, 0, 0.9);
+        this.shared = new Material({ metallic: 1, roughness: 0.15 });
+        for (let i = 0; i < 5; i++) add('orb' + i, Game.sphere(0.32, this.shared, 2, 1, '#e8b24a'), V(c - 2.2 + i * 0.8, 0.32, 0));
+        add('orb-own', Game.sphere(0.32, { metallic: 1, roughness: 0.15 }, 2, 1, '#e8b24a'), V(c + 2, 0.32, 0));
+
+        const len = (stops.length - 1) * GAP;
+        add('m-floor', Game.plane(V(0, 0, 0), V(0, 1, 0), V(1, 0, 0), len + 16, 16, tex('cobble'), 1, '#6a6a78'), V(len / 2, 0, 0));
+        return { objects, exhibits, stops, stop: 0, target: V(0, 0.7, 0), yaw: 0, pitch: 0.3, dist: 6.5 };
     }
 
-    _add(name, triangles, pos) {
+    // What the "Shared material" button cycles through. Changing a Material: set its fields, then call material.changed().
+    static SHARED_LOOKS = [
+        { name: 'polished metal', metallic: 1, roughness: 0.15 },
+        { name: 'brushed metal', metallic: 1, roughness: 0.5 },
+        { name: 'glossy paint', metallic: 0, roughness: 0.25 },
+        { name: 'cobble texture', metallic: 0, roughness: 0.9, texture: 'cobble' }
+    ];
+    _nextSharedLook() {
+        this.sharedLook = (this.sharedLook + 1) % Game.SHARED_LOOKS.length;
+        const look = Game.SHARED_LOOKS[this.sharedLook], layer = look.texture ? this.layers[look.texture] : null;
+        Object.assign(this.shared, { metallic: look.metallic, roughness: look.roughness,
+            textureIndex: layer ? layer.albedo : -1, normalMapIndex: layer ? layer.normal : -1 });
+        this.shared.changed();
+        this.sharedButton.text = 'Shared material: ' + look.name;
+    }
+
+    // One line switches the whole look: sun height, strength and colour, ambient light and sky. The sun's direction around the
+    // compass is kept (the demo still sweeps it). Already-drawn objects need nothing: lighting is read every frame.
+    _nextTimeOfDay() {
+        const T = Game.TIMES_OF_DAY, name = T[(T.indexOf(this.timeOfDay || 'day') + 1) % T.length];
+        this.timeOfDay = name;
+        this.renderer3D.applyLightingProfile({ timeOfDay: name, sky: { visible: this.skyVisible !== false } });   // keep the sky toggle's choice
+        this.timeButton.text = 'Time of day: ' + name;
+    }
+
+    // Walk the MATERIALS scene's camera to exhibit i.
+    _goToStop(i) {
+        const sc = this.scenes.materials;
+        sc.stop = (i + sc.stops.length) % sc.stops.length;
+        sc.target = new Vector3(sc.stops[sc.stop].x, 0.7, 0);
+        this.yaw = 0; this.pitch = 0.3; this.dist = 6.5;
+        this.stopLabel.text = `${sc.stop + 1} / ${sc.stops.length}: ${sc.stops[sc.stop].title}`;
+    }
+
+    _add(list, name, triangles, pos) {
         const o = new RenderableObject();
         o.name = name;
         o.triangles = triangles;
         o.isStatic = true;                // geometry is uploaded once; moving/rotating the object is still free
         o._textureSet = this.textureSet;  // rule 4
         o.position = pos;
-        this.objects.push(o);
+        list.push(o);
         return o;
+    }
+
+    // A point light that wanders past the exhibits: moving light is what makes a normal map visible. The last argument
+    // (castsShadows: true) gives it shadows in every direction: the exhibits throw moving shadows as it passes.
+    _buildTorch() {
+        const V = (x, y, z) => new Vector3(x, y, z);
+        this.torch = this.renderer3D.lightManager.createPointLight(V(0, 1.2, 3), V(1.0, 0.62, 0.3), Game.TORCH, 7, true);
+        // A light itself is invisible: this ActionSprite3D marks where it is. A billboard (always faces the camera) in the 3D
+        // scene, so exhibits hide it when it passes behind them and it shrinks with distance. Its picture is a soft dot painted
+        // on a canvas and handed over as base64 PNG; 'additive' blending adds its colour to what's behind it, like a glow.
+        const dot = Game.canvas(), g = dot.getContext('2d'), grad = g.createRadialGradient(256, 256, 0, 256, 256, 256);
+        grad.addColorStop(0, 'rgba(255,240,200,1)'); grad.addColorStop(0.25, 'rgba(255,170,70,0.9)'); grad.addColorStop(1, 'rgba(255,120,30,0)');
+        g.fillStyle = grad; g.fillRect(0, 0, 512, 512);
+        this.torchSprite = new ActionSprite3D({ base64Data: dot.toDataURL('image/png').split(',')[1], width: 0.35, height: 0.35, billboard: true, blendMode: 'additive', position: V(0, 1.2, 3) });
+        for (const s of Object.values(this.scenes)) s.objects.push(this.torchSprite);
     }
 
     // ---- 5. the game --------------------------------------------------------------------------------------------------------
     _buildUI() {
         const ui = this.ui, panelW = 262, x = 14;
-        ui.makePanel({ x: 6, y: 6, width: panelW + 24, height: 540, title: 'Textures', zIndex: 0 });
-        ui.makeLabel({ x: x + 6, y: 40, width: panelW, height: 18, text: 'drag to orbit, wheel to zoom', fontSize: 12, color: 'muted', zIndex: 1 });
-        ui.makeLabel({ x: x + 6, y: 66, width: panelW, height: 18, text: 'INSPECT A MATERIAL', fontSize: 12, color: 'muted', uppercase: true, zIndex: 1 });
-        this.radio = ui.makeRadioGroup({
-            x: x + 6, y: 86, width: panelW, height: 6 * 26, itemHeight: 26, zIndex: 1, selected: this.inspected,
-            options: this.materials.map((m, i) => ({ label: m.title, value: i })),
+        const T = this.texturesUI = [], M = this.materialsUI = [];
+        const t = (c) => (T.push(c), c), m = (c) => (M.push(c), c);
+
+        // the TEXTURES scene's panels
+        t(ui.makePanel({ x: 6, y: 6, width: panelW + 24, height: 592, title: 'Textures', zIndex: 0 }));
+        t(ui.makeLabel({ x: x + 6, y: 40, width: panelW, height: 18, text: 'drag to orbit, wheel to zoom', fontSize: 12, color: 'muted', zIndex: 1 }));
+        t(ui.makeLabel({ x: x + 6, y: 66, width: panelW, height: 18, text: 'INSPECT A MATERIAL', fontSize: 12, color: 'muted', uppercase: true, zIndex: 1 }));
+        this.radio = t(ui.makeRadioGroup({
+            x: x + 6, y: 86, width: panelW, height: Game.MATERIALS.length * 26, itemHeight: 26, zIndex: 1, selected: this.inspected,
+            options: this.materials.map((mat, i) => ({ label: mat.title, value: i })),
             onChange: (i) => this._inspect(i)
-        });
-        // Normal map strength is ONE global for every material, not a per-material value: 0..2, and 0 turns normal mapping off.
-        this.normalSlider = ui.makeSlider({ x: x + 6, y: 252, width: panelW - 12, label: 'Normal map strength (global)', min: 0, max: 2, step: 0.05, value: 1, zIndex: 1,
-            onChange: (v) => { lightingConstants.MATERIAL.NORMAL_MAP_STRENGTH.value = v; } });
-        this.roughSlider = ui.makeSlider({ x: x + 6, y: 292, width: panelW - 12, label: 'Roughness (selected material)', min: 0, max: 1, step: 0.01, value: 0.85, zIndex: 1,
-            onChange: (v) => this._setMaterial({ roughness: v }) });
-        this.metalSlider = ui.makeSlider({ x: x + 6, y: 332, width: panelW - 12, label: 'Metallic (selected material)', min: 0, max: 1, step: 0.01, value: 0, zIndex: 1,
-            onChange: (v) => this._setMaterial({ metallic: v }) });
-        this.sunSlider = ui.makeSlider({ x: x + 6, y: 372, width: panelW - 12, label: 'Sun direction (degrees)', min: 150, max: 330, step: 1, value: this.sunAzimuth, zIndex: 1,
-            onChange: (v) => { this.sunAzimuth = v; this.animateSun = false; this.sunToggle.checked = false; } });
-        this.sunToggle = ui.makeToggle({ x: x + 6, y: 420, label: 'Animate the sun', checked: this.animateSun, zIndex: 1, clickableLabel: true, onChange: (c) => { this.animateSun = c; } });
-        ui.makeToggle({ x: x + 6, y: 448, label: 'Moving point light', checked: this.torchOn, zIndex: 1, clickableLabel: true, onChange: (c) => { this.torchOn = c; this.torch.setIntensity(c ? Game.TORCH : 0); } });
-        ui.makeToggle({ x: x + 6, y: 476, label: 'Mipmaps + anisotropic filtering', checked: true, zIndex: 1, clickableLabel: true,
-            onChange: (c) => this._setFiltering(c) });
-        ui.makeToggle({ x: x + 6, y: 504, label: 'Animate the lava texture', checked: this.animateLava, zIndex: 1, clickableLabel: true, onChange: (c) => { this.animateLava = c; } });
-        ui.makePanel({ x: Game.WIDTH - 292, y: 6, width: 286, height: 616, title: 'Layers of this material', zIndex: 0 });
+        }));
+        // The global normal map strength multiplies every surface's (a Material's own is normalScale).
+        this.normalSlider = t(ui.makeSlider({ x: x + 6, y: 304, width: panelW - 12, label: 'Normal map strength (global)', min: 0, max: 2, step: 0.05, value: 1, zIndex: 1,
+            onChange: (v) => { lightingConstants.MATERIAL.NORMAL_MAP_STRENGTH.value = v; } }));
+        this.roughSlider = t(ui.makeSlider({ x: x + 6, y: 344, width: panelW - 12, label: 'Roughness (selected material)', min: 0, max: 1, step: 0.01, value: 0.85, zIndex: 1,
+            onChange: (v) => this._setMaterial({ roughness: v }) }));
+        this.metalSlider = t(ui.makeSlider({ x: x + 6, y: 384, width: panelW - 12, label: 'Metallic (selected material)', min: 0, max: 1, step: 0.01, value: 0, zIndex: 1,
+            onChange: (v) => this._setMaterial({ metallic: v }) }));
+        this.sunSlider = t(ui.makeSlider({ x: x + 6, y: 424, width: panelW - 12, label: 'Sun direction (degrees)', min: 150, max: 330, step: 1, value: this.sunAzimuth, zIndex: 1,
+            onChange: (v) => { this.sunAzimuth = v; this.animateSun = false; this.sunToggle.checked = false; } }));
+        this.sunToggle = t(ui.makeToggle({ x: x + 6, y: 472, label: 'Animate the sun', checked: this.animateSun, zIndex: 1, clickableLabel: true, onChange: (c) => { this.animateSun = c; } }));
+        this.torchToggles = [t(ui.makeToggle({ x: x + 6, y: 500, label: 'Moving point light', checked: this.torchOn, zIndex: 1, clickableLabel: true, onChange: (c) => this._setTorch(c) }))];
+        t(ui.makeToggle({ x: x + 6, y: 528, label: 'Mipmaps + anisotropic filtering', checked: true, zIndex: 1, clickableLabel: true,
+            onChange: (c) => this._setFiltering(c) }));
+        t(ui.makeToggle({ x: x + 6, y: 556, label: 'Animate LAVA (CPU repaint)', checked: this.animateLava, zIndex: 1, clickableLabel: true, onChange: (c) => { this.animateLava = c; } }));
+        t(ui.makePanel({ x: Game.WIDTH - 292, y: 6, width: 286, height: 616, title: 'Layers of this material', zIndex: 0 }));
+
+        // the MATERIALS scene's panel
+        m(ui.makePanel({ x: 6, y: 6, width: panelW + 24, height: 560, title: 'Materials', zIndex: 0 }));
+        [['drag to orbit, wheel to zoom', 40], ['In each pair: left without, right with.', 62], ['Every exhibit is commented in textures.js.', 80]]
+            .forEach(([text, y]) => m(ui.makeLabel({ x: x + 6, y, width: panelW, height: 18, text, fontSize: 12, color: 'muted', zIndex: 1 })));
+        m(ui.makeButton({ x: x + 6, y: 108, width: 40, height: 30, text: '<', zIndex: 1, onClick: () => this._goToStop(this.scenes.materials.stop - 1) }));
+        m(ui.makeButton({ x: x + panelW - 46, y: 108, width: 40, height: 30, text: '>', zIndex: 1, onClick: () => this._goToStop(this.scenes.materials.stop + 1) }));
+        this.stopLabel = m(ui.makeLabel({ x: x + 6, y: 144, width: panelW, height: 18, text: '', fontSize: 12, zIndex: 1 }));
+        this.sharedButton = m(ui.makeButton({ x: x + 6, y: 168, width: panelW - 12, height: 30, text: 'Shared material: ' + Game.SHARED_LOOKS[0].name, zIndex: 1,
+            onClick: () => this._nextSharedLook() }));
+        // Live Material edits: change the field, then material.changed().
+        m(ui.makeSlider({ x: x + 6, y: 220, width: panelW - 12, label: 'Clearcoat amount (right red ball)', min: 0, max: 1, step: 0.01, value: 1, zIndex: 1,
+            onChange: (v) => { this.coat.clearcoat = { factor: v, roughnessFactor: 0.04 }; this.coat.changed(); } }));
+        m(ui.makeSlider({ x: x + 6, y: 260, width: panelW - 12, label: 'Sheen amount (right ring)', min: 0, max: 1, step: 0.01, value: 1, zIndex: 1,
+            onChange: (v) => { this.velvet.sheen = { colorFactor: [0.9 * v, 0.55 * v, 1 * v], roughnessFactor: 0.35 }; this.velvet.changed(); } }));
+        m(ui.makeSlider({ x: x + 6, y: 300, width: panelW - 12, label: 'Specular occlusion (right pool)', min: 0, max: 1, step: 0.01, value: 0.7, zIndex: 1,
+            onChange: (v) => { this.poolOccluded.specularOcclusion = v; this.poolOccluded.changed(); } }));
+        m(ui.makeSlider({ x: x + 6, y: 340, width: panelW - 12, label: 'Normal map strength (global)', min: 0, max: 2, step: 0.05, value: 1, zIndex: 1,
+            onChange: (v) => { lightingConstants.MATERIAL.NORMAL_MAP_STRENGTH.value = v; this.normalSlider.value = v; } }));
+        this.sunToggle2 = m(ui.makeToggle({ x: x + 6, y: 390, label: 'Animate the sun', checked: this.animateSun, zIndex: 1, clickableLabel: true,
+            onChange: (c) => { this.animateSun = c; this.sunToggle.checked = c; } }));
+        this.torchToggles.push(m(ui.makeToggle({ x: x + 6, y: 418, label: 'Moving point light', checked: this.torchOn, zIndex: 1, clickableLabel: true, onChange: (c) => this._setTorch(c) })));
+        m(ui.makeToggle({ x: x + 6, y: 446, label: 'Draw the sky behind the scene', checked: true, zIndex: 1, clickableLabel: true,
+            onChange: (c) => { this.skyVisible = c; this.renderer3D.applyLightingProfile({ sky: { visible: c } }); } }));   // merges into the current sky
+        m(ui.makeLabel({ x: x + 6, y: 474, width: panelW, height: 18, text: 'Off: the flat clearColor shows, but shiny', fontSize: 12, color: 'muted', zIndex: 1 }));
+        m(ui.makeLabel({ x: x + 6, y: 492, width: panelW, height: 18, text: 'things still reflect the sky.', fontSize: 12, color: 'muted', zIndex: 1 }));
+        this.timeButton = m(ui.makeButton({ x: x + 6, y: 518, width: panelW - 12, height: 30, text: 'Time of day: day', zIndex: 1, onClick: () => this._nextTimeOfDay() }));
+
+        // the scene switch, always shown
+        ui.makeButton({ x: Game.WIDTH / 2 - 150, y: Game.HEIGHT - 48, width: 140, height: 34, text: 'Textures scene', zIndex: 1, onClick: () => this._setScene('textures') });
+        ui.makeButton({ x: Game.WIDTH / 2 + 10, y: Game.HEIGHT - 48, width: 140, height: 34, text: 'Materials scene', zIndex: 1, onClick: () => this._setScene('materials') });
         this._inspect(this.inspected);
+        this._goToStop(0);
+    }
+
+    // Switch scenes: each keeps its own camera, and only its own panels are shown.
+    _setScene(name) {
+        if (this.scene) Object.assign(this.scene, { yaw: this.yaw, pitch: this.pitch, dist: this.dist });
+        this.sceneName = name;
+        this.scene = this.scenes[name];
+        ({ yaw: this.yaw, pitch: this.pitch, dist: this.dist } = this.scene);
+        for (const c of this.texturesUI) c.visible = name === 'textures';
+        for (const c of this.materialsUI) c.visible = name === 'materials';
+    }
+
+    _setTorch(on) {
+        this.torchOn = on;
+        this.torch.setIntensity(on ? Game.TORCH : 0);
+        this.torchSprite.alpha = on ? 1 : 0;
+        for (const tg of this.torchToggles) tg.checked = on;
     }
 
     _inspect(i) {
@@ -683,7 +1099,7 @@ class Game {
         this.textureSet.updateMaterialPropertiesTexture();
     }
 
-    // An ANIMATED texture. The engine has no "update this layer" call, so repaint the pixels (Game.lavaFrame) and upload them into
+    // The CPU-repainted texture (rule 7). The engine has no "update this layer" call, so repaint the pixels (Game.lavaFrame) and upload them into
     // the layers yourself: texSubImage3D into the array at the layer indices you kept (this.layers). The crust moves, so albedo,
     // normal map and emissive map are all new every update. Mip levels are rebuilt after, or the lava would only animate up
     // close. Up to 24 times a second (every third frame at 60 fps) is plenty for slow plates. Restore the binding, as always.
@@ -711,15 +1127,18 @@ class Game {
         dt = Math.min(dt || 1 / 60, 0.05);
         if (!this.ready) return;
         this.time += dt;
-        if (this.animateLava) this._updateLava(dt);
+        if (this.animateLava && this.sceneName === 'textures') this._updateLava(dt);
         this.ui.update(dt);
         this._orbit();
 
         if (this.animateSun) { this.sunAzimuth = 250 + 45 * Math.sin(this.time * 0.25); this.sunSlider.value = this.sunAzimuth; } // sweep across the lit side
+        this.sunToggle2.checked = this.animateSun;
         this.renderer3D.applyLightingProfile({ sun: { azimuth: this.sunAzimuth } });
         if (this.torchOn) {
             const a = this.time * 0.38;
-            this.torch.setPosition(new Vector3(Math.sin(a) * 7.5, 1.1 + 0.3 * Math.sin(a * 2.3), 0.4 + Math.cos(a * 1.4) * 0.6));
+            const tour = this.sceneName === 'materials', cx = tour ? this.scene.target.x : 0, reach = tour ? 2.5 : 7.5;   // in MATERIALS it follows the tour
+            this.torch.setPosition(new Vector3(cx + Math.sin(a) * reach, 1.1 + 0.3 * Math.sin(a * 2.3), (tour ? 1.6 : 0.4) + Math.cos(a * 1.4) * 0.6));
+            this.torchSprite.position = this.torch.position;
         }
         this.torus.rotationY += dt * 0.5;
     }
@@ -736,7 +1155,7 @@ class Game {
         this._last = { x: p.x, y: p.y };
         const wheel = this.input.consumeWheel();
         if (wheel.y && !this.ui.capturesPointer(p.x, p.y)) this.dist = Math.min(40, Math.max(4, this.dist * (1 + wheel.y * 0.0012)));
-        const target = new Vector3(0, 0.9, -0.6);
+        const target = this.scene.target;
         this.camera.target = target;
         this.camera.position = target.add(new Vector3(Math.sin(this.yaw) * Math.cos(this.pitch), Math.sin(this.pitch), Math.cos(this.yaw) * Math.cos(this.pitch)).mult(this.dist));
     }
@@ -758,24 +1177,23 @@ class Game {
             ctx.fillText('Painting textures in code...', Game.WIDTH / 2, Game.HEIGHT / 2);
             return;
         }
-        this.renderer3D.render({ renderableObjects: this.objects, camera: this.camera, clearColor: { r: 0.05, g: 0.06, b: 0.09 } });
+        // clearColor: the flat backdrop, seen only while the sky is hidden (see THE BACKGROUND AND THE TIME OF DAY, above Game.TIMES_OF_DAY)
+        this.renderer3D.render({ renderableObjects: this.scene.objects, camera: this.camera, clearColor: { r: 0.05, g: 0.06, b: 0.09 } });
         this._drawLabels(ctx);   // under the UI, so panels cover them
         this.ui.draw('gui');
-        this._drawLayers(ctx);   // over the right panel's background
+        if (this.sceneName === 'textures') this._drawLayers(ctx);   // over the right panel's background
     }
 
     _drawLabels(ctx) {
-        ctx.font = '600 13px sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-        for (const ex of this.exhibits) {
+        ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+        for (const ex of this.scene.exhibits) {
+            if (this.scene.stops && Math.abs(ex.x - this.scene.target.x) > 3.2) continue;   // the tour: only the exhibit you're at
             const s = this._toScreen(new Vector3(ex.x, ex.top + 0.35, ex.z));
             if (!s) continue;
-            const w = ctx.measureText(ex.label).width + 16;
-            ctx.fillStyle = 'rgba(8,10,16,0.72)'; ctx.fillRect(s.x - w / 2, s.y - 12, w, 24);
-            ctx.fillStyle = '#f1f1f6'; ctx.fillText(ex.label, s.x, s.y);
-        }
-        if (this.torchOn) {
-            const s = this._toScreen(this.torch.position);
-            if (s) { ctx.fillStyle = 'rgba(255,170,70,0.95)'; ctx.beginPath(); ctx.arc(s.x, s.y, 5, 0, Math.PI * 2); ctx.fill(); }
+            ctx.font = ex.small ? '11px sans-serif' : '600 13px sans-serif';
+            const w = ctx.measureText(ex.label).width + (ex.small ? 10 : 16), h = ex.small ? 18 : 24;
+            ctx.fillStyle = ex.small ? 'rgba(8,10,16,0.55)' : 'rgba(8,10,16,0.72)'; ctx.fillRect(s.x - w / 2, s.y - h / 2, w, h);
+            ctx.fillStyle = ex.small ? '#d6d6e2' : '#f1f1f6'; ctx.fillText(ex.label, s.x, s.y);
         }
     }
 
@@ -796,15 +1214,19 @@ class Game {
             else { ctx.fillStyle = 'rgba(255,255,255,0.06)'; ctx.fillRect(x, y + 8, size, size); }
             ctx.fillStyle = '#c8c8d8'; ctx.font = '11px sans-serif'; ctx.fillText(e.note, x, y + size + 26);
         });
-        const lines = [
+        const lines = m.procedural ? [
+            'COMPUTED: the GPU works out its',
+            'colour, bumps and glow per pixel,',
+            'every frame (MOLTEN_GLSL). The',
+            'albedo above is only a stand-in.'
+        ] : [
             'Normal map: flat = (128,128,255).',
             'Red = x (right), green = y (UP).',
             'The shader only ever sees the',
-            'normal map, never the height.',
-            '',
-            `Roughness and metallic belong to`,
-            `the albedo layer, not the pixels.`
+            'normal map, never the height.'
         ];
+        lines.push('', 'Roughness and metallic belong to', 'the albedo layer, not the pixels.');
+        if (m.scrollLayers) lines.push('', 'MOVING: painted once. Its', `${m.scrollLayers.length} scrollLayers slide copies of it`, 'past each other on the GPU and', 'average them (rule 7): free.');
         ctx.fillStyle = '#9898b8'; ctx.font = '12px sans-serif';
         lines.forEach((l, i) => ctx.fillText(l, X, 440 + i * 17));
     }

@@ -27,8 +27,9 @@ class ShadowRenderer3D {
         validObjects.length = 0;
         for (let i = 0; i < objects.length; i++) {
             const obj = objects[i];
-            // castsShadow === false opts an object out (water surfaces, rain: a flat translucent sheet must not shade what it covers)
-            if (obj && obj.castsShadow !== false && obj.triangles && obj.triangles.length > 0) {
+            // castsShadow === false opts an object out (water surfaces, rain: a flat translucent sheet must not shade what it covers).
+            // An object faded all the way out (alpha 0) is invisible and casts nothing either.
+            if (obj && obj.castsShadow !== false && !(obj.alpha <= 0) && obj.triangles && obj.triangles.length > 0) {
                 validObjects.push(obj);
             }
         }

@@ -492,7 +492,8 @@ class GLBLoader {
                     for (const primitive of mesh.primitives) {
                         // Extract primitive data for rendering
                         const positions = GLBLoader.getAttributeData(primitive.attributes.POSITION, gltf, binaryData);
-                        const indices = GLBLoader.getIndexData(primitive.indices, gltf, binaryData);
+                        const indices = GLBLoader.getTriangleIndices(primitive, gltf, binaryData, positions.length / 3);
+                        if (!indices) continue;
 
                         const primData = {
                             positions,
@@ -503,10 +504,7 @@ class GLBLoader {
                             weights: primitive.attributes.WEIGHTS_0
                                 ? GLBLoader.getAttributeData(primitive.attributes.WEIGHTS_0, gltf, binaryData)
                                 : null,
-                            material:
-                                primitive.material !== undefined
-                                    ? GLBLoader.getMaterialData(gltf.materials[primitive.material], gltf)
-                                    : { useTexture: false, textureIndex: -1, color: null },
+                            material: GLBLoader.materialFor(primitive.material, gltf, loader),
                             nodeMatrix: null // Don't bake transform - keep in local space
                         };
 
@@ -517,6 +515,22 @@ class GLBLoader {
                                 gltf,
                                 binaryData
                             );
+                        }
+
+                        // A second UV set, for textures that ask for it (texCoord 1: baked occlusion, light maps)
+                        if (primitive.attributes.TEXCOORD_1 !== undefined) {
+                            primData.texCoords1 = GLBLoader.getAttributeData(primitive.attributes.TEXCOORD_1, gltf, binaryData);
+                        }
+
+                        // The file's tangents (VEC4: xyz + handedness)
+                        if (primitive.attributes.TANGENT !== undefined) {
+                            primData.tangents4 = GLBLoader.getAttributeData(primitive.attributes.TANGENT, gltf, binaryData);
+                        }
+
+                        // Vertex colours (COLOR_0: RGB or RGBA, linear, any component type)
+                        if (primitive.attributes.COLOR_0 !== undefined) {
+                            primData.colors = GLBLoader.getAttributeData(primitive.attributes.COLOR_0, gltf, binaryData);
+                            primData.colorSize = GLBLoader.COMPONENTS[gltf.accessors[primitive.attributes.COLOR_0].type];
                         }
 
                         // Extract vertex normals if present (for smooth shading from Blender)
@@ -545,53 +559,7 @@ class GLBLoader {
                     // Extract world transform from the node's world matrix
                     const worldTranslation = new Vector3(node.matrix[12], node.matrix[13], node.matrix[14]);
 
-                    // Extract world scale from matrix rows
-                    const sx = Math.sqrt(
-                        node.matrix[0] * node.matrix[0] +
-                            node.matrix[1] * node.matrix[1] +
-                            node.matrix[2] * node.matrix[2]
-                    );
-                    const sy = Math.sqrt(
-                        node.matrix[4] * node.matrix[4] +
-                            node.matrix[5] * node.matrix[5] +
-                            node.matrix[6] * node.matrix[6]
-                    );
-                    const sz = Math.sqrt(
-                        node.matrix[8] * node.matrix[8] +
-                            node.matrix[9] * node.matrix[9] +
-                            node.matrix[10] * node.matrix[10]
-                    );
-                    const worldScale = new Vector3(sx, sy, sz);
-
-                    // Extract rotation by normalizing out the scale and converting to quaternion
-                    const trace = node.matrix[0] / sx + node.matrix[5] / sy + node.matrix[10] / sz;
-                    let worldRotation = new Quaternion(0, 0, 0, 1);
-
-                    if (trace > 0) {
-                        const s = Math.sqrt(trace + 1) * 2;
-                        worldRotation.w = 0.25 * s;
-                        worldRotation.x = (node.matrix[6] / sz - node.matrix[9] / sy) / s;
-                        worldRotation.y = (node.matrix[8] / sx - node.matrix[2] / sz) / s;
-                        worldRotation.z = (node.matrix[1] / sx - node.matrix[4] / sy) / s;
-                    } else if (node.matrix[0] > node.matrix[5] && node.matrix[0] > node.matrix[10]) {
-                        const s = Math.sqrt(1 + node.matrix[0] / sx - node.matrix[5] / sy - node.matrix[10] / sz) * 2;
-                        worldRotation.w = (node.matrix[6] / sz - node.matrix[9] / sy) / s;
-                        worldRotation.x = 0.25 * s;
-                        worldRotation.y = (node.matrix[1] / sx + node.matrix[4] / sy) / s;
-                        worldRotation.z = (node.matrix[8] / sx + node.matrix[2] / sz) / s;
-                    } else if (node.matrix[5] > node.matrix[10]) {
-                        const s = Math.sqrt(1 + node.matrix[5] / sy - node.matrix[0] / sx - node.matrix[10] / sz) * 2;
-                        worldRotation.w = (node.matrix[8] / sx - node.matrix[2] / sz) / s;
-                        worldRotation.x = (node.matrix[1] / sx + node.matrix[4] / sy) / s;
-                        worldRotation.y = 0.25 * s;
-                        worldRotation.z = (node.matrix[6] / sz + node.matrix[9] / sy) / s;
-                    } else {
-                        const s = Math.sqrt(1 + node.matrix[10] / sz - node.matrix[0] / sx - node.matrix[5] / sy) * 2;
-                        worldRotation.w = (node.matrix[1] / sx - node.matrix[4] / sy) / s;
-                        worldRotation.x = (node.matrix[8] / sx + node.matrix[2] / sz) / s;
-                        worldRotation.y = (node.matrix[6] / sz + node.matrix[9] / sy) / s;
-                        worldRotation.z = 0.25 * s;
-                    }
+                    const { rotation: worldRotation, scale: worldScale } = GLBLoader.decomposeMatrix(node.matrix);
 
                     // Create physics mesh for this object using primitive data directly
                     let physicsData = null;
@@ -695,33 +663,13 @@ class GLBLoader {
      * @private
      */
     static createTrianglesFromPrimitive(primData, loader) {
-        const { positions, indices, joints, weights, material, texCoords, nodeMatrix, normals } = primData;
+        const { positions, indices, joints, weights, material, texCoords, nodeMatrix, normals, colors, colorSize } = primData;
         const triangles = [];
 
-        // Calculate tangents if we have UV coordinates (needed for normal mapping)
-        let tangents = null;
-        if (texCoords) {
-            // Compute face normals for tangent calculation
-            const faceNormals = new Float32Array(indices.length);
-            for (let i = 0; i < indices.length; i += 3) {
-                const i0 = indices[i];
-                const i1 = indices[i + 1];
-                const i2 = indices[i + 2];
-
-                const p0 = new Vector3(positions[i0 * 3], positions[i0 * 3 + 1], positions[i0 * 3 + 2]);
-                const p1 = new Vector3(positions[i1 * 3], positions[i1 * 3 + 1], positions[i1 * 3 + 2]);
-                const p2 = new Vector3(positions[i2 * 3], positions[i2 * 3 + 1], positions[i2 * 3 + 2]);
-
-                const edge1 = p1.sub(p0);
-                const edge2 = p2.sub(p0);
-                const faceNormal = edge1.cross(edge2).normalize();
-
-                faceNormals[i] = faceNormal.x;
-                faceNormals[i + 1] = faceNormal.y;
-                faceNormals[i + 2] = faceNormal.z;
-            }
-            tangents = GLBLoader.calculateTangents(positions, faceNormals, texCoords, indices);
-        }
+        // Tangents (xyz + handedness w) for normal mapping: the file's own TANGENT when it has one (they match the bake the
+        // normal map was made from), else computed from positions, normals and UVs.
+        let tangents = primData.tangents4 || null;
+        if (!tangents && texCoords) tangents = GLBLoader.calculateTangents(positions, normals, texCoords, indices);
 
         // Build vertex pool with deduplication by position + UV (to match Blender's vertex count)
         const vertexPool = [];
@@ -746,7 +694,8 @@ class GLBLoader {
             const uv = texCoords ? { u: texCoords[i * 2], v: texCoords[i * 2 + 1] } : null;
 
             // Get tangent for this vertex
-            const tangent = tangents ? new Vector3(tangents[i * 3], tangents[i * 3 + 1], tangents[i * 3 + 2]) : null;
+            let tangent = null;
+            if (tangents) { tangent = new Vector3(tangents[i * 4], tangents[i * 4 + 1], tangents[i * 4 + 2]); tangent.w = tangents[i * 4 + 3] < 0 ? -1 : 1; }
 
             // Get vertex normal if available (from Blender smoothing)
             const normal = normals ? new Vector3(normals[i * 3], normals[i * 3 + 1], normals[i * 3 + 2]) : null;
@@ -774,6 +723,7 @@ class GLBLoader {
                 normal: normal,
                 jointIndices: joints ? [joints[i * 4], joints[i * 4 + 1], joints[i * 4 + 2], joints[i * 4 + 3]] : null,
                 weights: weights ? [weights[i * 4], weights[i * 4 + 1], weights[i * 4 + 2], weights[i * 4 + 3]] : null,
+                color: colors ? [colors[i * colorSize], colors[i * colorSize + 1], colors[i * colorSize + 2]] : null,
                 uv: uv
             });
         }
@@ -801,9 +751,13 @@ class GLBLoader {
 
             // Apply material properties to triangle
             if (material) {
-                if (material.alpha !== undefined) {
+                // OPAQUE ignores the factor's alpha; MASK and BLEND use it
+                if (material.alpha !== undefined && material.alphaMode !== "OPAQUE") {
                     triangle.alpha = material.alpha;
                 }
+                if (material.alphaMode !== undefined) triangle.alphaMode = material.alphaMode;
+                if (material.alphaCutoff !== undefined) triangle.alphaCutoff = material.alphaCutoff;
+                if (material.doubleSided) triangle.doubleSided = true;
                 if (material.metallic !== undefined) {
                     triangle.metallic = material.metallic;
                 }
@@ -812,6 +766,9 @@ class GLBLoader {
                 }
                 if (material.emissive !== undefined) {
                     triangle.emissive = material.emissive;
+                }
+                if (material.emissiveStrength !== undefined) {
+                    triangle.emissiveStrength = material.emissiveStrength;
                 }
                 if (material.ior !== undefined) {
                     triangle.ior = material.ior;
@@ -837,8 +794,20 @@ class GLBLoader {
                 if (material.iridescence) {
                     triangle.iridescence = material.iridescence;
                 }
-                // Store material with all texture map indices
-                triangle.material = material;
+                // The glTF material as an engine Material, shared by every triangle that uses it
+                triangle.material = material.built || material;
+            }
+
+            // Vertex colours times the base colour factor, both linear, encoded as the sRGB 0..1 the renderer expects
+            if (colors) {
+                const f = (material && material.colorLinear) || [1, 1, 1];
+                const enc = (c) => { c = Math.min(1, Math.max(0, c)); return c <= 0.0031308 ? 12.92 * c : 1.055 * Math.pow(c, 1 / 2.4) - 0.055; };
+                triangle.vertexColors = vertices.map((v) => ({ r: enc(v.color[0] * f[0]), g: enc(v.color[1] * f[1]), b: enc(v.color[2] * f[2]) }));
+            }
+
+            if (primData.texCoords1) {
+                const t1 = primData.texCoords1;
+                triangle.uvs1 = [indices[i], indices[i + 1], indices[i + 2]].map((k) => ({ u: t1[k * 2], v: t1[k * 2 + 1] }));
             }
 
             // Store UV coordinates
@@ -892,6 +861,63 @@ class GLBLoader {
      * @returns {Object} Material data with color and optional texture indices
      * @private
      */
+    /**
+     * Split a column-major 4x4 transform (no shear) into translation, rotation and scale. A mirroring transform
+     * (negative determinant) comes back with a negative x scale.
+     * @param {ArrayLike<number>} m
+     * @returns {{translation: Vector3, rotation: Quaternion, scale: Vector3}}
+     */
+    static decomposeMatrix(m) {
+        let sx = Math.hypot(m[0], m[1], m[2]); const sy = Math.hypot(m[4], m[5], m[6]), sz = Math.hypot(m[8], m[9], m[10]);
+        const det = m[0] * (m[5] * m[10] - m[6] * m[9]) - m[4] * (m[1] * m[10] - m[2] * m[9]) + m[8] * (m[1] * m[6] - m[2] * m[5]);
+        if (det < 0) sx = -sx;
+        // the rotation part, each column divided by its own scale; rXY = row X, column Y
+        const r00 = m[0] / sx, r10 = m[1] / sx, r20 = m[2] / sx;
+        const r01 = m[4] / sy, r11 = m[5] / sy, r21 = m[6] / sy;
+        const r02 = m[8] / sz, r12 = m[9] / sz, r22 = m[10] / sz;
+        const q = new Quaternion(0, 0, 0, 1), tr = r00 + r11 + r22;
+        if (tr > 0) {
+            const k = Math.sqrt(tr + 1) * 2;
+            q.w = 0.25 * k; q.x = (r21 - r12) / k; q.y = (r02 - r20) / k; q.z = (r10 - r01) / k;
+        } else if (r00 > r11 && r00 > r22) {
+            const k = Math.sqrt(1 + r00 - r11 - r22) * 2;
+            q.w = (r21 - r12) / k; q.x = 0.25 * k; q.y = (r01 + r10) / k; q.z = (r02 + r20) / k;
+        } else if (r11 > r22) {
+            const k = Math.sqrt(1 + r11 - r00 - r22) * 2;
+            q.w = (r02 - r20) / k; q.x = (r01 + r10) / k; q.y = 0.25 * k; q.z = (r12 + r21) / k;
+        } else {
+            const k = Math.sqrt(1 + r22 - r00 - r11) * 2;
+            q.w = (r10 - r01) / k; q.x = (r02 + r20) / k; q.y = (r12 + r21) / k; q.z = 0.25 * k;
+        }
+        return { translation: new Vector3(m[12], m[13], m[14]), rotation: q, scale: new Vector3(sx, sy, sz) };
+    }
+
+    /**
+     * The material data for a primitive's material index, built once per glTF material and shared. `.built` is the
+     * engine Material every triangle of that material points at: the file's own numbers, per material, nothing guessed.
+     * @private
+     */
+    static materialFor(index, gltf, loader) {
+        if (index === undefined) return { useTexture: false, textureIndex: -1, color: null };
+        const cache = loader._materialCache || (loader._materialCache = new Map());
+        if (cache.has(index)) return cache.get(index);
+        const d = GLBLoader.getMaterialData(gltf.materials[index], gltf);
+        d.built = new Material({
+            name: d.name || `material_${index}`,
+            textureIndex: d.useTexture ? d.textureIndex : -1,
+            normalMapIndex: d.normalMapIndex, normalScale: d.normalScale ?? 1,
+            metallicRoughnessMapIndex: d.metallicRoughnessMapIndex,
+            occlusionMapIndex: d.occlusionMapIndex ?? -1, occlusionStrength: d.occlusionStrength ?? 1,
+            emissiveMapIndex: d.emissiveMapIndex, textureTransforms: d.textureTransforms || null,
+            metallic: d.metallic, roughness: d.roughness, ior: d.ior ?? 1.5, transmission: d.transmission ?? 0,
+            emissive: d.emissive, emissiveStrength: d.emissiveStrength ?? 1, volume: d.volume,
+            alphaMode: d.alphaMode, alphaCutoff: d.alphaCutoff, doubleSided: d.doubleSided,
+            sheen: d.sheen, clearcoat: d.clearcoat, anisotropy: d.anisotropy, iridescence: d.iridescence, dispersion: d.dispersion
+        });
+        cache.set(index, d);
+        return d;
+    }
+
     static getMaterialData(material, gltf) {
         const materialData = {
             useTexture: false,
@@ -902,14 +928,37 @@ class GLBLoader {
             color: null,
             alpha: 1.0,
             name: null,
-            // PBR properties
-            metallic: 0.0,
+            // PBR properties (glTF's defaults: a material that leaves a factor out means 1)
+            metallic: 1.0,
             roughness: 1.0,
+            alphaMode: "OPAQUE",
+            alphaCutoff: 0.5,
+            doubleSided: false,
             emissive: [0, 0, 0],
             ior: 1.5 // Default IOR, will be overridden if present in material
         };
 
         if (!material) return materialData;
+
+        // Where each texture sits on the surface: KHR_texture_transform and the texture's UV set (texCoord)
+        const place = (info) => {
+            if (!info) return null;
+            const x = info.extensions && info.extensions.KHR_texture_transform;
+            const texCoord = (x && x.texCoord !== undefined ? x.texCoord : info.texCoord) || 0;
+            if (!x && !texCoord) return null;
+            return { offset: (x && x.offset) || [0, 0], rotation: (x && x.rotation) || 0, scale: (x && x.scale) || [1, 1], texCoord };
+        };
+        const pbr = material.pbrMetallicRoughness || {};
+        const tt = {
+            base: place(pbr.baseColorTexture), normal: place(material.normalTexture),
+            metallicRoughness: place(pbr.metallicRoughnessTexture), occlusion: place(material.occlusionTexture),
+            emissive: place(material.emissiveTexture)
+        };
+        if (Object.values(tt).some((v) => v)) materialData.textureTransforms = tt;
+
+        materialData.alphaMode = material.alphaMode || "OPAQUE";
+        if (material.alphaCutoff !== undefined) materialData.alphaCutoff = material.alphaCutoff;
+        materialData.doubleSided = !!material.doubleSided;
 
         // Extract material name if present
         if (material.name) {
@@ -950,6 +999,18 @@ class GLBLoader {
             }
         }
 
+        // Normal strength, and the occlusion map (red channel) with its strength
+        if (material.normalTexture && material.normalTexture.scale !== undefined) materialData.normalScale = material.normalTexture.scale;
+        if (material.occlusionTexture) {
+            const texIdx = material.occlusionTexture.index;
+            const texture = gltf.textures ? gltf.textures[texIdx] : null;
+            const imageIdx = texture && typeof texture.source === "number" ? texture.source : texIdx;
+            if (imageIdx !== undefined && gltf.images && gltf.images[imageIdx]) {
+                materialData.occlusionMapIndex = imageIdx;
+                materialData.occlusionStrength = material.occlusionTexture.strength ?? 1;
+            }
+        }
+
         // Extract emissive map if present
         if (material.emissiveTexture) {
             const texIdx = material.emissiveTexture.index;
@@ -963,13 +1024,13 @@ class GLBLoader {
         // Always extract color factor as fallback
         if (material.pbrMetallicRoughness?.baseColorFactor) {
             const [r, g, b, a] = material.pbrMetallicRoughness.baseColorFactor;
-            materialData.color = `#${Math.floor(r * 255)
-                .toString(16)
-                .padStart(2, "0")}${Math.floor(g * 255)
-                .toString(16)
-                .padStart(2, "0")}${Math.floor(b * 255)
-                .toString(16)
-                .padStart(2, "0")}`;
+            // the factor is LINEAR; triangle colours are sRGB hex (the shader decodes them), so encode it
+            const hex = (c) => {
+                const v = c <= 0.0031308 ? 12.92 * c : 1.055 * Math.pow(c, 1 / 2.4) - 0.055;
+                return Math.round(Math.min(1, Math.max(0, v)) * 255).toString(16).padStart(2, "0");
+            };
+            materialData.color = `#${hex(r)}${hex(g)}${hex(b)}`;
+            materialData.colorLinear = [r, g, b];
 
             // Extract alpha if present
             if (a !== undefined) {
@@ -990,6 +1051,11 @@ class GLBLoader {
         // Extract emissive factor
         if (material.emissiveFactor) {
             materialData.emissive = material.emissiveFactor;
+        }
+
+        // KHR_materials_emissive_strength: multiplies the emissive factor (lets a glow go past 1)
+        if (material.extensions?.KHR_materials_emissive_strength?.emissiveStrength !== undefined) {
+            materialData.emissiveStrength = material.extensions.KHR_materials_emissive_strength.emissiveStrength;
         }
 
         // Extract IOR from KHR_materials_ior extension
@@ -1058,95 +1124,55 @@ class GLBLoader {
     }
 
     /**
-     * Calculate tangents for a primitive's vertices using positions, normals, and UVs.
-     * Uses the Lengyel algorithm for robust tangent generation.
-     * @param {Float32Array} positions - Vertex positions (x,y,z per vertex)
-     * @param {Float32Array} normals - Vertex normals (x,y,z per vertex)
-     * @param {Float32Array} texCoords - UV coordinates (u,v per vertex)
-     * @param {Uint32Array|Uint16Array} indices - Triangle indices
-     * @returns {Float32Array} Tangents (x,y,z per vertex)
-     * @private
+     * Per-vertex tangents for a primitive, 4 floats each: xyz (perpendicular to the normal, along +u) and w, the
+     * handedness (-1 where the UVs are mirrored), so that bitangent = cross(normal, tangent) * w.
+     * @param {Float32Array} positions - xyz per vertex
+     * @param {Float32Array|null} normals - xyz per vertex (null: area-weighted face normals are used)
+     * @param {Float32Array} texCoords - uv per vertex
+     * @param {Uint32Array} indices - triangle list
+     * @returns {Float32Array}
      */
     static calculateTangents(positions, normals, texCoords, indices) {
-        const vertexCount = positions.length / 3;
-        const tangents = new Float32Array(positions.length); // Same layout as positions
-        const bitangents = new Float32Array(positions.length);
-
-        // Initialize accumulators
-        for (let i = 0; i < vertexCount; i++) {
-            tangents[i * 3] = 0;
-            tangents[i * 3 + 1] = 0;
-            tangents[i * 3 + 2] = 0;
-            bitangents[i * 3] = 0;
-            bitangents[i * 3 + 1] = 0;
-            bitangents[i * 3 + 2] = 0;
-        }
-
-        // Process each triangle
+        const n = positions.length / 3;
+        const T = new Float32Array(n * 3), B = new Float32Array(n * 3), N = normals ? null : new Float32Array(n * 3);
         for (let i = 0; i < indices.length; i += 3) {
-            const i0 = indices[i];
-            const i1 = indices[i + 1];
-            const i2 = indices[i + 2];
-
-            // Get vertex positions
-            const p0 = new Vector3(positions[i0 * 3], positions[i0 * 3 + 1], positions[i0 * 3 + 2]);
-            const p1 = new Vector3(positions[i1 * 3], positions[i1 * 3 + 1], positions[i1 * 3 + 2]);
-            const p2 = new Vector3(positions[i2 * 3], positions[i2 * 3 + 1], positions[i2 * 3 + 2]);
-
-            // Get UV coordinates
-            const u0 = new Vector2(texCoords[i0 * 2], texCoords[i0 * 2 + 1]);
-            const u1 = new Vector2(texCoords[i1 * 2], texCoords[i1 * 2 + 1]);
-            const u2 = new Vector2(texCoords[i2 * 2], texCoords[i2 * 2 + 1]);
-
-            // Edge vectors
-            const edge1 = p1.sub(p0);
-            const edge2 = p2.sub(p0);
-
-            // UV differences
-            const dUV1 = new Vector2(u1.x - u0.x, u1.y - u0.y);
-            const dUV2 = new Vector2(u2.x - u0.x, u2.y - u0.y);
-
-            // Calculate determinant
-            const r = 1.0 / (dUV1.x * dUV2.y - dUV1.y * dUV2.x);
-            if (!isFinite(r)) continue; // Skip degenerate triangles
-
-            // Calculate tangent and bitangent
-            const tangent = edge1.scale(dUV2.y).sub(edge2.scale(dUV1.y)).scale(r);
-            const bitangent = edge2.scale(dUV1.x).sub(edge1.scale(dUV2.x)).scale(r);
-
-            // Accumulate to vertices
-            for (const idx of [i0, i1, i2]) {
-                tangents[idx * 3] += tangent.x;
-                tangents[idx * 3 + 1] += tangent.y;
-                tangents[idx * 3 + 2] += tangent.z;
-                bitangents[idx * 3] += bitangent.x;
-                bitangents[idx * 3 + 1] += bitangent.y;
-                bitangents[idx * 3 + 2] += bitangent.z;
+            const a = indices[i], b = indices[i + 1], c = indices[i + 2];
+            const e1x = positions[b * 3] - positions[a * 3], e1y = positions[b * 3 + 1] - positions[a * 3 + 1], e1z = positions[b * 3 + 2] - positions[a * 3 + 2];
+            const e2x = positions[c * 3] - positions[a * 3], e2y = positions[c * 3 + 1] - positions[a * 3 + 1], e2z = positions[c * 3 + 2] - positions[a * 3 + 2];
+            if (N) {
+                const fx = e1y * e2z - e1z * e2y, fy = e1z * e2x - e1x * e2z, fz = e1x * e2y - e1y * e2x;
+                for (const k of [a, b, c]) { N[k * 3] += fx; N[k * 3 + 1] += fy; N[k * 3 + 2] += fz; }
+            }
+            const du1 = texCoords[b * 2] - texCoords[a * 2], dv1 = texCoords[b * 2 + 1] - texCoords[a * 2 + 1];
+            const du2 = texCoords[c * 2] - texCoords[a * 2], dv2 = texCoords[c * 2 + 1] - texCoords[a * 2 + 1];
+            const det = du1 * dv2 - du2 * dv1;
+            if (Math.abs(det) < 1e-20) continue;
+            const r = 1 / det;
+            const tx = (e1x * dv2 - e2x * dv1) * r, ty = (e1y * dv2 - e2y * dv1) * r, tz = (e1z * dv2 - e2z * dv1) * r;
+            const bx = (e2x * du1 - e1x * du2) * r, by = (e2y * du1 - e1y * du2) * r, bz = (e2z * du1 - e1z * du2) * r;
+            for (const k of [a, b, c]) {
+                T[k * 3] += tx; T[k * 3 + 1] += ty; T[k * 3 + 2] += tz;
+                B[k * 3] += bx; B[k * 3 + 1] += by; B[k * 3 + 2] += bz;
             }
         }
-
-        // Orthonormalize tangents against normals (Gram-Schmidt)
-        for (let i = 0; i < vertexCount; i++) {
-            const n = new Vector3(normals[i * 3], normals[i * 3 + 1], normals[i * 3 + 2]);
-            const t = new Vector3(tangents[i * 3], tangents[i * 3 + 1], tangents[i * 3 + 2]);
-            const b = new Vector3(bitangents[i * 3], bitangents[i * 3 + 1], bitangents[i * 3 + 2]);
-
-            // t = (t - (n · t) * n)
-            const dot = n.dot(t);
-            t.sub(n.scale(dot));
-            t.normalizeInPlace();
-
-            // Determine handedness
-            const cross = n.cross(t);
-            const handedness = cross.dot(b) < 0 ? -1 : 1;
-
-            // Store tangent with handedness in w component (we'll pack it as xyz only)
-            tangents[i * 3] = t.x;
-            tangents[i * 3 + 1] = t.y;
-            tangents[i * 3 + 2] = t.z;
+        const out = new Float32Array(n * 4), nrm = normals || N;
+        for (let i = 0; i < n; i++) {
+            let nx = nrm[i * 3], ny = nrm[i * 3 + 1], nz = nrm[i * 3 + 2];
+            const nl = Math.hypot(nx, ny, nz) || 1; nx /= nl; ny /= nl; nz /= nl;
+            let tx = T[i * 3], ty = T[i * 3 + 1], tz = T[i * 3 + 2];
+            const d = nx * tx + ny * ty + nz * tz;                 // remove the normal's part (Gram-Schmidt)
+            tx -= nx * d; ty -= ny * d; tz -= nz * d;
+            let tl = Math.hypot(tx, ty, tz);
+            if (tl < 1e-12) {                                      // no usable UV direction: any perpendicular will do
+                if (Math.abs(nx) < 0.9) { tx = 0; ty = -nz; tz = ny; } else { tx = nz; ty = 0; tz = -nx; }
+                tl = Math.hypot(tx, ty, tz) || 1;
+            }
+            tx /= tl; ty /= tl; tz /= tl;
+            const cx = ny * tz - nz * ty, cy = nz * tx - nx * tz, cz = nx * ty - ny * tx;   // cross(n, t)
+            const w = cx * B[i * 3] + cy * B[i * 3 + 1] + cz * B[i * 3 + 2] < 0 ? -1 : 1;
+            out[i * 4] = tx; out[i * 4 + 1] = ty; out[i * 4 + 2] = tz; out[i * 4 + 3] = w;
         }
-
-        return tangents;
+        return out;
     }
 
     /**
@@ -1170,65 +1196,85 @@ class GLBLoader {
     }
 
     /**
-     * Gets typed array data from a GLTF accessor.
-     * Handles different component types and creates appropriate typed arrays.
-     * @param {number} accessorIndex - Index of the accessor in GLTF accessors array
-     * @param {Object} gltf - The parsed GLTF JSON data
-     * @param {ArrayBuffer} binaryData - The binary buffer containing the actual data
-     * @returns {TypedArray} Data as appropriate TypedArray (Float32Array, Uint16Array, etc)
-     * @private
+     * Read a glTF accessor into a Float32Array (count x components), the whole spec:
+     *   - every component type (signed and unsigned byte / short, unsigned int, float);
+     *   - `normalized` integer data mapped to 0..1 (unsigned) or -1..1 (signed);
+     *   - interleaved buffers (`bufferView.byteStride`);
+     *   - an accessor with no bufferView (all zeros), and `sparse` overrides on top.
+     * Integer data that is not normalized (joint indices, indices) comes back as whole numbers.
+     * @param {number} accessorIndex
+     * @param {Object} gltf
+     * @param {ArrayBuffer} binaryData - the GLB binary chunk
+     * @returns {Float32Array}
      */
     static getAttributeData(accessorIndex, gltf, binaryData) {
-        const accessor = gltf.accessors[accessorIndex];
-        const bufferView = gltf.bufferViews[accessor.bufferView];
-        const byteOffset = (bufferView.byteOffset || 0) + (accessor.byteOffset || 0);
-        const count = accessor.count;
-        const components = {
-            SCALAR: 1,
-            VEC2: 2,
-            VEC3: 3,
-            VEC4: 4,
-            MAT4: 16
-        }[accessor.type];
-
-        // Choose array type based on component type
-        let ArrayType = Float32Array;
-        if (accessor.componentType === 5121) {
-            // UNSIGNED_BYTE
-            ArrayType = Uint8Array;
-        } else if (accessor.componentType === 5123) {
-            // UNSIGNED_SHORT
-            ArrayType = Uint16Array;
-        } else if (accessor.componentType === 5125) {
-            // UNSIGNED_INT
-            ArrayType = Uint32Array;
+        const a = gltf.accessors[accessorIndex];
+        const nc = GLBLoader.COMPONENTS[a.type];
+        const out = new Float32Array(a.count * nc);
+        const dv = new DataView(binaryData);
+        const size = GLBLoader.COMPONENT_BYTES[a.componentType];
+        const read = GLBLoader._componentReader(a.componentType, !!a.normalized);
+        if (a.bufferView !== undefined) {
+            const bv = gltf.bufferViews[a.bufferView];
+            const stride = bv.byteStride || size * nc;
+            const base = (bv.byteOffset || 0) + (a.byteOffset || 0);
+            for (let i = 0; i < a.count; i++) {
+                const o = base + i * stride;
+                for (let k = 0; k < nc; k++) out[i * nc + k] = read(dv, o + k * size);
+            }
         }
+        if (a.sparse) {
+            const sp = a.sparse, ib = gltf.bufferViews[sp.indices.bufferView], vb = gltf.bufferViews[sp.values.bufferView];
+            const readI = GLBLoader._componentReader(sp.indices.componentType, false), iSize = GLBLoader.COMPONENT_BYTES[sp.indices.componentType];
+            const iBase = (ib.byteOffset || 0) + (sp.indices.byteOffset || 0), vBase = (vb.byteOffset || 0) + (sp.values.byteOffset || 0);
+            for (let j = 0; j < sp.count; j++) {
+                const at = readI(dv, iBase + j * iSize);
+                for (let k = 0; k < nc; k++) out[at * nc + k] = read(dv, vBase + (j * nc + k) * size);
+            }
+        }
+        return out;
+    }
 
-        return new ArrayType(
-            binaryData.slice(byteOffset, byteOffset + count * components * ArrayType.BYTES_PER_ELEMENT)
-        );
+    static COMPONENTS = { SCALAR: 1, VEC2: 2, VEC3: 3, VEC4: 4, MAT2: 4, MAT3: 9, MAT4: 16 };
+    static COMPONENT_BYTES = { 5120: 1, 5121: 1, 5122: 2, 5123: 2, 5125: 4, 5126: 4 };
+
+    // One component at a byte offset, little-endian, normalized when asked (glTF's rules for each type)
+    static _componentReader(type, normalized) {
+        switch (type) {
+            case 5120: return normalized ? (d, o) => Math.max(d.getInt8(o) / 127, -1) : (d, o) => d.getInt8(o);
+            case 5121: return normalized ? (d, o) => d.getUint8(o) / 255 : (d, o) => d.getUint8(o);
+            case 5122: return normalized ? (d, o) => Math.max(d.getInt16(o, true) / 32767, -1) : (d, o) => d.getInt16(o, true);
+            case 5123: return normalized ? (d, o) => d.getUint16(o, true) / 65535 : (d, o) => d.getUint16(o, true);
+            case 5125: return (d, o) => d.getUint32(o, true);
+            default: return (d, o) => d.getFloat32(o, true);
+        }
     }
 
     /**
-     * Gets index data from a GLTF accessor.
-     * Creates appropriate typed array for vertex indices.
-     * @param {number} accessorIndex - Index of the accessor in GLTF accessors array
-     * @param {Object} gltf - The parsed GLTF JSON data
-     * @param {ArrayBuffer} binaryData - The binary buffer containing the actual data
-     * @returns {TypedArray|null} Index data as Uint32Array or Uint16Array, or null if no indices
-     * @private
+     * The triangle list of a primitive as a Uint32Array of vertex indices. Handles 8, 16 and 32 bit index buffers, no index
+     * buffer at all (vertices taken in order), and triangle strips and fans (turned into a plain list). Points and lines
+     * return null: they are not drawn.
+     * @param {Object} primitive - the glTF primitive
+     * @param {number} vertexCount - vertices in the primitive (for one with no index buffer)
      */
-    static getIndexData(accessorIndex, gltf, binaryData) {
-        if (accessorIndex === undefined) return null;
-
-        const accessor = gltf.accessors[accessorIndex];
-        const bufferView = gltf.bufferViews[accessor.bufferView];
-        const byteOffset = (bufferView.byteOffset || 0) + (accessor.byteOffset || 0);
-
-        return accessor.componentType === 5125
-            ? new Uint32Array(binaryData, byteOffset, accessor.count)
-            : new Uint16Array(binaryData, byteOffset, accessor.count);
+    static getTriangleIndices(primitive, gltf, binaryData, vertexCount) {
+        const mode = primitive.mode === undefined ? 4 : primitive.mode;
+        let src;
+        if (primitive.indices !== undefined) src = Uint32Array.from(GLBLoader.getAttributeData(primitive.indices, gltf, binaryData));
+        else { src = new Uint32Array(vertexCount); for (let i = 0; i < vertexCount; i++) src[i] = i; }
+        if (mode === 4) return src;
+        if (mode === 5 || mode === 6) {                 // strip / fan: n - 2 triangles
+            const out = [];
+            for (let i = 0; i + 2 < src.length; i++) {
+                if (mode === 5) { if (i % 2 === 0) out.push(src[i], src[i + 1], src[i + 2]); else out.push(src[i + 1], src[i], src[i + 2]); }
+                else out.push(src[0], src[i + 1], src[i + 2]);
+            }
+            return Uint32Array.from(out);
+        }
+        console.warn(`[GLBLoader] primitive mode ${mode} (points or lines) is not drawn`);
+        return null;
     }
+
 }
 
 /**
@@ -1282,6 +1328,12 @@ class Node {
             nodeData.scale ? nodeData.scale[1] : 1,
             nodeData.scale ? nodeData.scale[2] : 1
         );
+
+        // A node may give one 4x4 matrix instead of translation / rotation / scale: split it into those
+        if (nodeData.matrix) {
+            const d = GLBLoader.decomposeMatrix(nodeData.matrix);
+            this.translation = d.translation; this.rotation = d.rotation; this.scale = d.scale;
+        }
 
         /** @type {Float32Array} Node's transformation matrix */
         this.matrix = Matrix4.create();

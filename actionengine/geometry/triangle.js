@@ -25,14 +25,11 @@ class Triangle {
         // Alpha transparency (0-1), used in materials
         this.alpha = 1.0;
 
-        // Material properties
-        this.metallic = 0.0; // 0-1, how metallic the surface is
-        this.roughness = 1.0; // 0-1, how rough the surface is
-        this.emissive = [0, 0, 0]; // RGB color of emissive glow, [0-1, 0-1, 0-1]
-        this.ior = 1.5; // Index of refraction, affects Fresnel reflections
+        // Material properties. metallic, roughness, ior, transmission, alphaMode, alphaCutoff: see the prototype defaults
+        // at the bottom of this file. Set them on a triangle to choose them; left alone, the renderer's own settings apply.
+        this.emissive = [0, 0, 0]; // glow, linear RGB 0-1, added on top of the lighting (times the emissive map when there is one)
+        // emissiveStrength (default 1, on the prototype below): multiplies emissive, so a glow can go past 1
 
-        // KHR_materials_transmission - transparency with refraction
-        this.transmission = 0.0; // 0-1, factor controlling how much light passes through
 
         // KHR_materials_* extension blocks (volume/sheen/clearcoat/anisotropy/iridescence) are
         // LAZY — see the prototype accessors below the class. They used to be five object literals
@@ -155,3 +152,24 @@ for (const [prop, dflt] of [
         }
     });
 }
+
+// Shared defaults (no per-triangle allocation). Assigning one on a triangle chooses it for that triangle; the renderer
+// (Material.of in rendering/material.js) only uses a surface number the triangle set itself, else its global settings.
+Triangle.prototype.emissiveStrength = 1;   // multiplies emissive, so a glow can go past 1
+Triangle.prototype.metallic = 0.0;         // 0-1, how metallic the surface is
+Triangle.prototype.roughness = 1.0;        // 0-1, how rough the surface is
+Triangle.prototype.ior = 1.5;              // index of refraction, sets the reflection at head-on angles
+Triangle.prototype.transmission = 0.0;     // 0-1, how much light passes through
+Triangle.prototype.specularOcclusion = 0;  // 0-1, how much of the sky the surroundings hide from its reflection
+// alpha mode: null = as painted (texture alpha passes through), "OPAQUE" = alpha ignored,
+// "MASK" = alpha below alphaCutoff is a hole (in the shadows too), "BLEND" = see-through
+Triangle.prototype.alphaMode = null;
+Triangle.prototype.alphaCutoff = 0.5;
+Triangle.prototype.doubleSided = false;
+// uvs1 (optional): [{u, v}] x 3, a second UV set for textures whose Material transform asks for texCoord 1
+// vertexColors (optional): [{r, g, b}] x 3, sRGB 0..1 per corner, used instead of `color` (the glTF loader fills it from COLOR_0)
+//
+// Any other Material field (rendering/material.js) can be set on a triangle too, and Material.of() uses it:
+// textureIndex, normalMapIndex, normalScale, metallicRoughnessMapIndex, occlusionMapIndex, occlusionStrength,
+// emissiveMapIndex, textureTransforms, scrollLayers, procedural, proceduralParams, dispersion (plus volume, sheen,
+// clearcoat, anisotropy, iridescence above). Unset, they mean "not chosen".

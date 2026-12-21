@@ -50,6 +50,12 @@ class ShadowShader {
         in vec3 aPosition;
         in ivec4 aBoneIndices;
         in vec4 aBoneWeights;
+        in vec2 aTexCoord;              // cutouts: the material's base colour alpha decides coverage
+        in vec2 aTexCoord1;             // the second UV set, for a base texture placed on it
+        in float aMaterial;
+        out vec2 vMaskUV;
+        out vec2 vMaskUV1;
+        flat out float vMaskMat;
         
         uniform mat4 uLightSpaceMatrix;
         uniform vec3 uModelPos;
@@ -72,6 +78,7 @@ class ShadowShader {
         ${this.getMatrixConstructionHelpers()}
         
         void main() {
+            vMaskUV = aTexCoord; vMaskUV1 = aTexCoord1; vMaskMat = aMaterial;
             // Apply skeletal animation if bone weights are present
             vec3 skinnedPosition = aPosition;
             
@@ -136,6 +143,12 @@ class ShadowShader {
         in vec3 aPosition;
         in ivec4 aBoneIndices;
         in vec4 aBoneWeights;
+        in vec2 aTexCoord;              // cutouts: the material's base colour alpha decides coverage
+        in vec2 aTexCoord1;             // the second UV set, for a base texture placed on it
+        in float aMaterial;
+        out vec2 vMaskUV;
+        out vec2 vMaskUV1;
+        flat out float vMaskMat;
          
          uniform mat4 uLightSpaceMatrix;
          uniform vec3 uModelPos;
@@ -161,6 +174,7 @@ class ShadowShader {
         ${this.getMatrixConstructionHelpers()}
         
         void main() {
+            vMaskUV = aTexCoord; vMaskUV1 = aTexCoord1; vMaskMat = aMaterial;
             // Apply skeletal animation if bone weights are present
             vec3 skinnedPosition = aPosition;
             
@@ -199,8 +213,28 @@ class ShadowShader {
         uniform float uShadowMapSize;
         
         out vec4 fragColor;
+
+        // CUTOUTS: a material with alpha mode MASK leaves its holes out of the shadow (MaterialTable row 5 and 7)
+        in vec2 vMaskUV;
+        in vec2 vMaskUV1;
+        flat in float vMaskMat;
+        uniform bool uMasked;               // set per object: its mesh has a MASK material
+        uniform highp sampler2D uMaterialPropertiesTexture;
+        uniform mediump sampler2DArray uTextureArray;
+        vec4 maskRow(int k) { int t = int(vMaskMat + 0.5) * 24 + k; return texelFetch(uMaterialPropertiesTexture, ivec2(t % 1024, t / 1024), 0); }
+        void maskDiscard() {
+            if (!uMasked) return;
+            vec4 m7 = maskRow(7);
+            if (int(m7.r + 0.5) != 1) return;
+            float layer = maskRow(5).r;
+            vec4 t0 = maskRow(9), t1 = maskRow(10);   // the base texture's UV set and placement
+            vec2 src = t0.w > 0.5 ? vMaskUV1 : vMaskUV;
+            vec2 uv = vec2(dot(t0.xy, src) + t0.z, dot(t1.xy, src) + t1.z);
+            if (layer >= 0.0 && texture(uTextureArray, vec3(uv, layer)).a < m7.g) discard;
+        }
         
         void main() {
+            maskDiscard();
             // DIRECTIONAL ONLY: Direct depth from gl_FragCoord.z
             float depth = gl_FragCoord.z;
             
@@ -284,7 +318,27 @@ class ShadowShader {
          uniform vec3 uLightPos;
          uniform float uFarPlane;
 
+        // CUTOUTS: a material with alpha mode MASK leaves its holes out of the shadow (MaterialTable row 5 and 7)
+        in vec2 vMaskUV;
+        in vec2 vMaskUV1;
+        flat in float vMaskMat;
+        uniform bool uMasked;               // set per object: its mesh has a MASK material
+        uniform highp sampler2D uMaterialPropertiesTexture;
+        uniform mediump sampler2DArray uTextureArray;
+        vec4 maskRow(int k) { int t = int(vMaskMat + 0.5) * 24 + k; return texelFetch(uMaterialPropertiesTexture, ivec2(t % 1024, t / 1024), 0); }
+        void maskDiscard() {
+            if (!uMasked) return;
+            vec4 m7 = maskRow(7);
+            if (int(m7.r + 0.5) != 1) return;
+            float layer = maskRow(5).r;
+            vec4 t0 = maskRow(9), t1 = maskRow(10);   // the base texture's UV set and placement
+            vec2 src = t0.w > 0.5 ? vMaskUV1 : vMaskUV;
+            vec2 uv = vec2(dot(t0.xy, src) + t0.z, dot(t1.xy, src) + t1.z);
+            if (layer >= 0.0 && texture(uTextureArray, vec3(uv, layer)).a < m7.g) discard;
+        }
+
          void main() {
+             maskDiscard();
              // Get distance between fragment and light source
              float lightDistance = length(vFragPos - uLightPos);
 

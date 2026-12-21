@@ -151,14 +151,17 @@ class ActionModel3D {
      */
     _copyTriangleProperties(fromTriangle, toTriangle) {
         toTriangle.alpha = fromTriangle.alpha;
-        toTriangle.metallic = fromTriangle.metallic;
-        toTriangle.roughness = fromTriangle.roughness;
+        for (const k of ["metallic", "roughness", "ior", "transmission", "alphaMode", "alphaCutoff", "doubleSided", "emissiveStrength", "specularOcclusion"]) {
+            if (Object.prototype.hasOwnProperty.call(fromTriangle, k)) toTriangle[k] = fromTriangle[k];   // only what was chosen
+        }
         toTriangle.emissive = fromTriangle.emissive;
         toTriangle.material = fromTriangle.material;
         toTriangle.uvs = fromTriangle.uvs;
         toTriangle.texture = fromTriangle.texture;
         toTriangle.tangents = fromTriangle.tangents;
         toTriangle.vertexNormals = fromTriangle.vertexNormals;
+        if (fromTriangle.vertexColors) toTriangle.vertexColors = fromTriangle.vertexColors;
+        if (fromTriangle.uvs1) toTriangle.uvs1 = fromTriangle.uvs1;
         toTriangle.jointData = fromTriangle.jointData;
         toTriangle.weightData = fromTriangle.weightData;
     }
@@ -181,6 +184,23 @@ class ActionModel3D {
 
             // Step 3: Copy all properties
             this._copyTriangleProperties(tri, transformedTri);
+
+            // Directions turn with the object too: normals by the inverse scale (so uneven scale tilts them correctly),
+            // tangents by the scale; a mirroring scale flips the tangents' handedness.
+            const t = object.transform, sc = t.scale;
+            if (tri.vertexNormals) {
+                transformedTri.vertexNormals = tri.vertexNormals.map((n) =>
+                    n && this._rotateDirection(n.x / sc.x, n.y / sc.y, n.z / sc.z, t.rotation));
+            }
+            if (tri.tangents) {
+                const flip = sc.x * sc.y * sc.z < 0 ? -1 : 1;
+                transformedTri.tangents = tri.tangents.map((g) => {
+                    if (!g) return g;
+                    const r = this._rotateDirection(g.x * sc.x, g.y * sc.y, g.z * sc.z, t.rotation);
+                    if (g.w !== undefined) r.w = g.w * flip;
+                    return r;
+                });
+            }
 
             transformedTriangles.push(transformedTri);
         }
@@ -332,6 +352,17 @@ class ActionModel3D {
      * Transform a vertex by an object's transform
      * @private
      */
+    // A direction (no translation) turned by a rotation quaternion and normalized
+    _rotateDirection(x, y, z, q) {
+        const ix = q.w * x + q.y * z - q.z * y, iy = q.w * y + q.z * x - q.x * z;
+        const iz = q.w * z + q.x * y - q.y * x, iw = -q.x * x - q.y * y - q.z * z;
+        const rx = ix * q.w + iw * -q.x + iy * -q.z - iz * -q.y;
+        const ry = iy * q.w + iw * -q.y + iz * -q.x - ix * -q.z;
+        const rz = iz * q.w + iw * -q.z + ix * -q.y - iy * -q.x;
+        const l = Math.hypot(rx, ry, rz) || 1;
+        return new Vector3(rx / l, ry / l, rz / l);
+    }
+
     _transformVertex(vertex, transform) {
         // Apply scale
         let x = vertex.x * transform.scale.x;

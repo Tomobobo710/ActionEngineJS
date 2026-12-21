@@ -293,73 +293,9 @@ class TextureSet {
         return { width: dim, height: dim, effectiveCount };
     }
 
-    /**
-     * Create material properties texture for this model's textures
-     * @private
-     */
+    // The per-layer properties now reach the GPU through the renderer's MaterialTable (rendering/material.js), which
+    // reads them for every plain triangle drawn with this set. Nothing to build here.
     _createMaterialPropertiesTexture() {
-        const gl = this.gl;
-        const textureCount = this.textureCount;
-
-        // Default PBR + transmission + volume properties
-        const defaults = {
-            roughness: 0.8,
-            metallic: 0.0,
-            ior: 1.5,
-            transmission: 0.0,
-            volume: {
-                thicknessFactor: 0.0,
-                attenuationDistance: 1.0,
-                attenuationColor: [1, 1, 1]
-            }
-        };
-
-        // Build properties array - 12 values per texture (3 RGBA32F samples)
-        // First RGBA: roughness, metallic, ior, transmission
-        // Second RGBA: volumeThickness, volumeAttenuationDistance, volumeColor.r, volumeColor.g
-        // Third RGBA: volumeColor.b, reserved, reserved, reserved
-        const data = new Float32Array(textureCount * 12);
-        for (let i = 0; i < textureCount; i++) {
-            const textureName = this.textureMetadata[i]?.name || `texture_${i}`;
-            const props = this.materialProperties.get(textureName) || defaults;
-            const volume = props.volume || defaults.volume;
-            // First sample (RGBA)
-            data[i * 12 + 0] = props.roughness;
-            data[i * 12 + 1] = props.metallic;
-            data[i * 12 + 2] = props.ior;
-            data[i * 12 + 3] = props.transmission ?? 0.0;
-            // Second sample (RGBA)
-            data[i * 12 + 4] = volume.thicknessFactor ?? 0.0;
-            data[i * 12 + 5] = volume.attenuationDistance ?? 1.0;
-            data[i * 12 + 6] = volume.attenuationColor?.[0] ?? 1.0;
-            data[i * 12 + 7] = volume.attenuationColor?.[1] ?? 1.0;
-            // Third sample (RGBA)
-            data[i * 12 + 8] = volume.attenuationColor?.[2] ?? 1.0;
-            data[i * 12 + 9] = 0; // reserved
-            data[i * 12 + 10] = 0; // reserved
-            data[i * 12 + 11] = 0; // reserved
-        }
-
-        // Create 1D texture using tripled width to store 12 channels per texture
-        // Format: (textureCount * 3, 1) with RGBA32F
-        this.materialPropertiesTexture = gl.createTexture();
-        gl.bindTexture(gl.TEXTURE_2D, this.materialPropertiesTexture);
-        gl.texImage2D(
-            gl.TEXTURE_2D,
-            0,
-            gl.RGBA32F,
-            textureCount * 3,  // Triple width to store 12 channels per texture
-            1,
-            0,
-            gl.RGBA,
-            gl.FLOAT,
-            data
-        );
-
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-
         this.materialPropertiesReady = true;
     }
 
@@ -429,6 +365,8 @@ class TextureSet {
         });
     }
 
+    static MAX_SCROLL_LAYERS = 3;
+
     /**
      * Set material properties for a specific texture in this set
      */
@@ -438,64 +376,12 @@ class TextureSet {
     }
 
     /**
-     * Update the material properties texture on the GPU with current CPU-side values
-     * Call this after modifying materialProperties via setMaterialProperties
+     * Per-layer properties: set them with setMaterialProperties(layerName, { roughness, metallic, ior, transmission,
+     * specularOcclusion, volume, scrollLayers, procedural, proceduralParams }), then call this so triangles already drawn with this set
+     * pick up the change. Triangles holding their own Material (rendering/material.js) are not affected.
      */
     updateMaterialPropertiesTexture() {
-        if (!this.materialPropertiesReady || !this.materialPropertiesTexture) return;
-
-        const gl = this.gl;
-        const textureCount = this.textureCount;
-
-        // Default PBR + transmission + volume properties
-        const defaults = {
-            roughness: 0.8,
-            metallic: 0.0,
-            ior: 1.5,
-            transmission: 0.0,
-            volume: {
-                thicknessFactor: 0.0,
-                attenuationDistance: 1.0,
-                attenuationColor: [1, 1, 1]
-            }
-        };
-
-        // Rebuild properties array with current materialProperties
-        // 12 values per texture (3 RGBA32F samples)
-        const data = new Float32Array(textureCount * 12);
-        for (let i = 0; i < textureCount; i++) {
-            const textureName = this.textureMetadata[i]?.name || `texture_${i}`;
-            const props = this.materialProperties.get(textureName) || defaults;
-            const volume = props.volume || defaults.volume;
-            // First sample (RGBA)
-            data[i * 12 + 0] = props.roughness;
-            data[i * 12 + 1] = props.metallic;
-            data[i * 12 + 2] = props.ior;
-            data[i * 12 + 3] = props.transmission ?? 0.0;
-            // Second sample (RGBA)
-            data[i * 12 + 4] = volume.thicknessFactor ?? 0.0;
-            data[i * 12 + 5] = volume.attenuationDistance ?? 1.0;
-            data[i * 12 + 6] = volume.attenuationColor?.[0] ?? 1.0;
-            data[i * 12 + 7] = volume.attenuationColor?.[1] ?? 1.0;
-            // Third sample (RGBA)
-            data[i * 12 + 8] = volume.attenuationColor?.[2] ?? 1.0;
-            data[i * 12 + 9] = 0; // reserved
-            data[i * 12 + 10] = 0; // reserved
-            data[i * 12 + 11] = 0; // reserved
-        }
-
-        // Update texture data on GPU
-        gl.bindTexture(gl.TEXTURE_2D, this.materialPropertiesTexture);
-        gl.texSubImage2D(
-            gl.TEXTURE_2D,
-            0,
-            0, 0,
-            textureCount * 3,
-            1,
-            gl.RGBA,
-            gl.FLOAT,
-            data
-        );
+        Material.refreshFromSet(this);
     }
 
     /**
@@ -504,7 +390,6 @@ class TextureSet {
     destroy() {
         const gl = this.gl;
         if (this.textureArray) gl.deleteTexture(this.textureArray);
-        if (this.materialPropertiesTexture) gl.deleteTexture(this.materialPropertiesTexture);
         this.textureArray = null;
         this.materialPropertiesTexture = null;
     }

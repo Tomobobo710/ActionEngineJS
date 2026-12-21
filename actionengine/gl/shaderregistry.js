@@ -35,6 +35,7 @@ class ShaderRegistry {
 
     constructor() {
         this._variants = new Map();
+        this.version = 0;
     }
 
     /**
@@ -57,6 +58,7 @@ class ShaderRegistry {
             }
         }
         this._variants.set(name, variant);
+        this.version = (this.version || 0) + 1;     // programs built from this namespace check it to know they're stale
     }
 
     /** True if a variant with this name has been registered in this namespace. */

@@ -48,11 +48,8 @@ class ProgramManager {
             color: "aColor",
             alpha: "aAlpha",
             texCoord: "aTexCoord",
-            textureIndex: "aTextureIndex",
-            useTexture: "aUseTexture",
-            normalMapIndex: "aNormalMapIndex",
-            metallicRoughnessMapIndex: "aMetallicRoughnessMapIndex",
-            emissiveMapIndex: "aEmissiveMapIndex",
+            texCoord1: "aTexCoord1",            // second UV set (glTF TEXCOORD_1)
+            material: "aMaterial",              // row in the renderer's MaterialTable (rendering/material.js)
             boneIndices: "aBoneIndices",
             boneWeights: "aBoneWeights"
         };
@@ -280,7 +277,8 @@ class ProgramManager {
             // swap, especially if a game ever swaps variants more than once per session/frame).
             if (!this._objectProgramCache) this._objectProgramCache = new Map();
 
-            const psKey = this.pointShadowsCompiled ? "" : "#noPointShadows";
+            const psKey = (this.pointShadowsCompiled ? "" : "#noPointShadows") + "#m" + ShaderRegistry.for("material").version;
+            this._materialVersion = ShaderRegistry.for("material").version;
             let cached = this._objectProgramCache.get(variant + psKey);
             if (!cached) {
                 // Update the object shader variant (also validates the name, falling back to
@@ -338,6 +336,14 @@ class ProgramManager {
      * cached program after the first compile. Variants whose source lacks the #ifndef are unaffected.
      * @param {boolean} enabled - true when any point light needs its shadow sampled this frame
      */
+    /**
+     * Rebuild the object shader if procedural materials (ShaderRegistry.for("material")) were registered since it was built:
+     * their code is compiled into it. Cheap when nothing changed; ActionRenderer3D calls it every frame.
+     */
+    syncProceduralMaterials() {
+        if (this.objectShader && this._materialVersion !== ShaderRegistry.for("material").version) this.setObjectShaderVariant(this.currentVariant);
+    }
+
     setPointShadowsCompiled(enabled) {
         enabled = !!enabled;
         if (enabled === this.pointShadowsCompiled) return;
@@ -409,6 +415,7 @@ class ProgramManager {
                 modelRotation: this.gl.getUniformLocation(program, "uModelRotation"),
                 modelScale: this.gl.getUniformLocation(program, "uModelScale"),
                 ...this._instancingLocations(program),
+                ...this._shadowMaskLocations(program),
                 debugShadowMap: this.gl.getUniformLocation(program, "uDebugShadowMap"),
                 forceShadowMapTest: this.gl.getUniformLocation(program, "uForceShadowMapTest"),
                 shadowMapSize: this.gl.getUniformLocation(program, "uShadowMapSize")
@@ -461,6 +468,7 @@ class ProgramManager {
                 modelRotation: this.gl.getUniformLocation(program, "uModelRotation"),
                 modelScale: this.gl.getUniformLocation(program, "uModelScale"),
                 ...this._instancingLocations(program),
+                ...this._shadowMaskLocations(program),
                 lightPos: this.gl.getUniformLocation(program, "uLightPos"),
                 farPlane: this.gl.getUniformLocation(program, "uFarPlane"),
                 debugShadowMap: this.gl.getUniformLocation(program, "uDebugShadowMap"),
@@ -608,6 +616,17 @@ class ProgramManager {
      * texture (no vertex attribute slots used) instead of uniforms. A program that does not declare them (a custom variant)
      * reports null and is drawn one object at a time.
      */
+    // Shadow passes: what a cutout (alpha MASK) material needs to cut its holes out of the shadow too
+    _shadowMaskLocations(program) {
+        const gl = this.gl;
+        return {
+            maskUV: gl.getAttribLocation(program, "aTexCoord"),
+            maskUV1: gl.getAttribLocation(program, "aTexCoord1"),
+            maskMaterial: gl.getAttribLocation(program, "aMaterial"),
+            masked: gl.getUniformLocation(program, "uMasked")
+        };
+    }
+
     _instancingLocations(program) {
         const gl = this.gl;
         return {
@@ -637,11 +656,8 @@ class ProgramManager {
             color: gl.getAttribLocation(program, attr.color),
             alpha: gl.getAttribLocation(program, attr.alpha),
             texCoord: gl.getAttribLocation(program, attr.texCoord),
-            textureIndex: gl.getAttribLocation(program, attr.textureIndex),
-            useTexture: gl.getAttribLocation(program, attr.useTexture),
-            normalMapIndex: gl.getAttribLocation(program, attr.normalMapIndex),
-            metallicRoughnessMapIndex: gl.getAttribLocation(program, attr.metallicRoughnessMapIndex),
-            emissiveMapIndex: gl.getAttribLocation(program, attr.emissiveMapIndex),
+            texCoord1: gl.getAttribLocation(program, attr.texCoord1),
+            material: gl.getAttribLocation(program, attr.material),
             boneIndices: gl.getAttribLocation(program, attr.boneIndices),
             boneWeights: gl.getAttribLocation(program, attr.boneWeights),
 
@@ -651,6 +667,10 @@ class ProgramManager {
             modelPos: gl.getUniformLocation(program, unif.modelPos),
             modelRotation: gl.getUniformLocation(program, unif.modelRotation),
             modelScale: gl.getUniformLocation(program, unif.modelScale),
+            objectAlpha: gl.getUniformLocation(program, "uObjectAlpha"),     // the object's own alpha (RenderableObject.alpha)
+            peelMode: gl.getUniformLocation(program, "uPeelMode"),           // depth peeling of the see-through pass
+            time: gl.getUniformLocation(program, "uTime"),                   // seconds, for material scroll layers
+            peelPrevDepth: gl.getUniformLocation(program, "uPeelPrevDepth"),
             ...this._instancingLocations(program),
             lightPos: gl.getUniformLocation(program, unif.lightPos),
             lightDir: gl.getUniformLocation(program, unif.lightDir),
