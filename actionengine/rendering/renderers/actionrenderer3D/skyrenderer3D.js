@@ -105,6 +105,7 @@ class SkyRenderer3D {
         uniform vec2 uTanHalf;              // tan(fov / 2) * aspect, tan(fov / 2)
         uniform float uExposure;
         uniform bool uTonemapEnabled;
+        uniform bool uFinishing;            // write light: FinishRenderer3D does the rest
         ${SkyRenderer3D.GLSL}
         vec3 acesTonemap(vec3 x) {
             const float a = 2.51; const float b = 0.03; const float c = 2.43; const float d = 0.59; const float e = 0.14;
@@ -112,7 +113,9 @@ class SkyRenderer3D {
         }
         void main() {
             vec3 d = normalize(uCamForward + vNdc.x * uTanHalf.x * uCamRight + vNdc.y * uTanHalf.y * uCamUp);
-            vec3 color = skyRadiance(d) * uExposure;
+            vec3 color = skyRadiance(d);
+            if (uFinishing) { fragColor = vec4(max(color, 0.0), 0.0); return; }     // (alpha: no mirror)
+            color *= uExposure;
             if (uTonemapEnabled) color = acesTonemap(color);
             fragColor = vec4(pow(max(color, 0.0), vec3(1.0 / 2.2)), 1.0);
         }`;
@@ -137,6 +140,7 @@ class SkyRenderer3D {
         const up = r.cross(f).normalize();
         const t = Math.tan(camera.fov / 2);
         gl.useProgram(this.program);
+        if (this.programManager.finish) this.programManager.finish.setUniforms(this.program);
         const u = (n) => gl.getUniformLocation(this.program, n);
         gl.uniform3f(u("uCamForward"), f.x, f.y, f.z);
         gl.uniform3f(u("uCamRight"), r.x, r.y, r.z);

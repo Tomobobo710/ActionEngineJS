@@ -135,9 +135,10 @@ class SpriteRenderer3D {
      * @param {Array} sprites - Array of ActionSprite3D objects
      * @param {Object} camera - Camera object
      * @param {Float32Array} projectionMatrix - Projection matrix
+     * @param {number} [far] - what the depth it writes is measured against (the camera's far)
      * @param {Float32Array} viewMatrix - View matrix
      */
-    render(sprites, camera, projectionMatrix, viewMatrix) {
+    render(sprites, camera, projectionMatrix, viewMatrix, far = ActionCamera.farOf(camera)) {
         if (!sprites || sprites.length === 0 || !this.program) {
             return;
         }
@@ -146,6 +147,7 @@ class SpriteRenderer3D {
 
         // Use billboard shader program
         gl.useProgram(this.program);
+        if (this.programManager.finish) this.programManager.finish.setUniforms(this.program);
 
         // Set up vertex attributes
         gl.bindBuffer(gl.ARRAY_BUFFER, this.quadBuffer);
@@ -166,7 +168,7 @@ class SpriteRenderer3D {
         // Set far plane for logarithmic depth (match object renderer)
         const farPlaneLoc = gl.getUniformLocation(this.program, "uFarPlane");
         if (farPlaneLoc !== -1 && farPlaneLoc !== null) {
-            gl.uniform1f(farPlaneLoc, 10000.0);
+            gl.uniform1f(farPlaneLoc, far);
         }
 
         // Calculate camera vectors for billboarding

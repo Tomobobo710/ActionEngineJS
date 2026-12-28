@@ -31,15 +31,25 @@ class ActionShadowFit {
      *   @param {number} opts.pullback - extra depth toward the light, so casters above the visible
      *                                   slice (e.g. a tall pillar) still cast into view
      * @returns {{left,right,bottom,top,near,far,eye:Vector3,up:Vector3}|null} fit spec, or null if
-     *          the inputs are degenerate (caller falls back to static constants)
+     *          the inputs are degenerate (caller keeps the last one)
+     *   @param {{center, radius, pullback}} [opts.focus] - fit this ball instead of what the camera sees (render's
+     *                                   shadowFocus). center: Vector3 or [x, y, z]. pullback: instead of opts.pullback
+     *                                   / the automatic one. Everything else (snapping, bias, ...) is the same.
      */
     static fitDirectional(camera, lightDir, opts) {
-        const basis = ActionShadowFit._cameraBasis(camera);
-        if (!basis) return null;
         const L = lightDir.normalize();
         if (L.lengthSquared() < 1e-9) return null;
 
-        const fit = ActionShadowFit._fitSlice(camera, basis, L, opts.near, opts.distance, opts);
+        let fit;
+        if (opts.focus) {
+            const f = opts.focus, c = f.center;
+            const own = f.pullback === undefined ? opts : { ...opts, pullback: f.pullback, autoPullback: false };
+            fit = ActionShadowFit._fitSphere(Array.isArray(c) ? new Vector3(c[0], c[1], c[2]) : c, f.radius, L, own);
+        } else {
+            const basis = ActionShadowFit._cameraBasis(camera);
+            if (!basis) return null;
+            fit = ActionShadowFit._fitSlice(camera, basis, L, opts.near, opts.distance, opts);
+        }
         if (!fit) return null;
 
         // Publish the derived numbers so the live panel can show what the fit actually produced this
@@ -158,7 +168,8 @@ class ActionShadowFit {
 
     /**
      * Fit a single ortho shadow box to the camera frustum slice [sliceNear, sliceFar]. This is the core
-     * shared by both fitDirectional (one call, whole range) and fitCascades (one call per cascade).
+     * shared by both fitDirectional (one call, whole range) and fitCascades (one call per cascade): it finds the ball
+     * round the slice, _fitSphere makes the box.
      * @param {ActionCamera} camera
      * @param {{fwd,right,up}} basis - from _cameraBasis
      * @param {Vector3} L - normalized light travel direction
@@ -170,8 +181,6 @@ class ActionShadowFit {
      */
     static _fitSlice(camera, basis, L, sliceNear, sliceFar, opts) {
         const aspect = opts.aspect;
-        const mapSize = opts.mapSize;
-        let pullback = opts.pullback;
         const fwd = basis.fwd;
         const right = basis.right;
         const up = basis.up;
@@ -210,6 +219,20 @@ class ActionShadowFit {
             const d = corners[i].sub(center).length();
             if (d > radius) radius = d;
         }
+        return ActionShadowFit._fitSphere(center, radius, L, opts);
+    }
+
+    /**
+     * Fit an ortho shadow box to a ball in the world: radius steps, pullback, texel snapping and bias.
+     * @param {Vector3} center
+     * @param {number} radius
+     * @param {Vector3} L - normalized light travel direction
+     * @param {Object} opts - as _fitSlice
+     * @returns {Object|null} fit spec, plus center: the ball's own centre, before snapping
+     */
+    static _fitSphere(center, radius, L, opts) {
+        const mapSize = opts.mapSize;
+        let pullback = opts.pullback;
         // Quantize the radius so tiny per-frame wobble in the slice doesn't resize the box. The
         // quant level is a knob (from lightingConstants.AUTO_SHADOW): higher = finer steps (less
         // stable), lower = coarser (more stable).
@@ -299,6 +322,7 @@ class ActionShadowFit {
             bias: bias,
             slopeBias: slopeBias,
             texel: texel, // world-space shadow texel size, for normal-offset bias
+            center: center,
             radius: radius, // sphere radius of this slice — used for per-cascade readout / normal offset
             pullback: pullback // depth extension toward the light for this slice
         };

@@ -28,6 +28,10 @@ class ActionRenderer3D {
 
         this.debugRenderer = new DebugRenderer3D(this.gl, this.programManager, this.lightManager, this.glStateManager);
         this.weatherRenderer = new WeatherRenderer3D(this.gl, this.programManager);
+        this.finish = null;         // { bloom, threshold, spread, samples } to finish the picture (see FinishRenderer3D). null: straight to the screen
+        this.finishRenderer = new FinishRenderer3D(this.gl, this.glStateManager, this.lightManager);
+        this.glStateManager.finish = this.programManager.finish = this.finishRenderer;      // (for the renderers that only have one of these)
+        this.particleLights = 8;    // how many lights particles may put on the scene at once. Each costs something on every pixel it reaches. 0: none
         this._sunSprite = this._createSunSprite();
         this.skyRenderer = new SkyRenderer3D(this.gl, this.programManager);
 
@@ -87,7 +91,103 @@ class ActionRenderer3D {
         return p.applyTo(this);
     }
 
+    /**
+     * Draw one frame.
+     * @param {Object} renderData - { camera, renderableObjects, ... }
+     * @param {WebGLFramebuffer} [renderData.target] - draw into this instead of the canvas, for a game that finishes
+     *   the picture itself (bloom, grading, a screen inside the scene). It must be the size of the canvas and have
+     *   colour and depth. The game makes it and owns it. Left out: the canvas, as always.
+     * @param {Function} [renderData.sky] - sky(gl, camera, aspect): the game's own background, drawn instead of the
+     *   engine's, right after the clear and before any object, with depth test, blending and culling off. It is always
+     *   called, whatever the profile or clearColor say. With renderer.finish on it writes light, not screen colours. It may bind its own program, vertex array and textures; any
+     *   other GL state it changes it must put back. The engine's sun disc goes with the engine's sky. (Surfaces still reflect the profile's sky: keep the two alike.)
+     * @param {Function} [renderData.objectUniforms] - (gl, program): set the uniforms of an object shader of the game's own
+     *   (programManager.setObjectShaderVariant). Called every frame with its program in use, before anything is drawn with it.
+     * @param {Object} [renderData.shadowFocus] - { center: Vector3 | [x, y, z], radius, pullback? }: put all of the main
+     *   light's shadow map on this ball (a fight, a room) instead of on what the camera sees. Nothing outside it gets a
+     *   shadow. One map, so no cascades this frame. pullback: how far beyond the ball, towards the light, things still
+     *   cast into it (left out: worked out from what is there, up to about a third of the radius).
+     * @param {Object[]} [renderData.lights] - point lights for this frame only, on top of lightManager's: [{ position: [x, y, z],
+     *   radius, color: [r, g, b], intensity = 1 }]. No shadows. For lamps that flicker and lights that come and go: nothing
+     *   to create, move or remove.
+     * @param {ActionParticles|ActionParticles[]} [renderData.particles] - drawn over the scene, hidden by what is in front. Those made with
+     *   `light` light the scene too: the strongest renderer.particleLights (8) of them.
+     * @param {ActionParticles|ActionParticles[]} [renderData.viewmodelParticles] - what comes out of a viewmodel: a muzzle flash, smoke from the
+     *   barrel. Drawn after it and through its own lens (viewmodelOptions), so it sits right on the muzzle and is hidden by the weapon
+     *   where the weapon is in front. Positions in the world, like the viewmodel's. (`particles` are the world's: a viewmodel covers them.)
+     */
     render(renderData) {
+        // A camera that shakes, sways or rolls is drawn from there and put back: the game never finds the shake in camera.position.
+        // (Not in a headset: whoever wears it is the one who moves.)
+        const camera = renderData.camera;
+        if (!camera || !camera.moved || !camera.moved() || this.canvasManager.xrFramebuffer) return this._render(renderData);
+        const putBack = camera.applyMotion();
+        try { this._render(renderData); } finally { putBack(); }
+    }
+
+    _render(renderData) {
+        const canvas = this.canvasManager;
+        // (not in a headset, which draws both eyes into one picture, nor for the variant that has no colours to finish)
+        const finishing = this.finish && !canvas.xrFramebuffer && this.programManager.getCurrentVariant() !== "virtualboy" && this.finishRenderer.available();
+        if (!renderData.target && !finishing) {
+            this._renderFrame(renderData);
+            this._discardTriangles(renderData.renderableObjects);
+            return;
+        }
+        canvas.renderTarget = finishing ? this.finishRenderer.begin(this.finish, renderData.camera) : renderData.target;
+        let drawn = false;
+        try {
+            this._renderFrame(renderData);
+            drawn = true;
+        } finally {
+            // whatever is drawn next goes to the canvas again, even if this frame threw
+            canvas.renderTarget = null;
+            if (finishing) {
+                if (drawn) this.finishRenderer.end(renderData.target || null, this._finishFrame(renderData));
+                else this.finishRenderer.cancel();
+            }
+            canvas.resetToDefaultFramebuffer();
+        }
+        this._discardTriangles(renderData.renderableObjects);
+        // on top of the finished picture, not part of it
+        if (finishing && !renderData.target) this._drawShadowMapDebug(renderData.camera);
+    }
+
+    // What finishing needs to know about the frame besides its picture
+    _finishFrame(renderData) {
+        const camera = renderData.camera, aspect = Game.WIDTH / Game.HEIGHT, t = camera ? Math.tan(camera.fov / 2) : 1;
+        return {
+            view: camera ? ActionParticles.viewOf(camera, aspect) : { viewProjection: Matrix4.create(), position: [0, 0, 0], right: [1, 0, 0], up: [0, 1, 0], forward: [0, 0, -1] },
+            tan: [t * aspect, t],
+            time: this.currentTime,
+            particles: camera && renderData.particles && !this._hasViewmodels(renderData) ? [].concat(renderData.particles) : []
+        };
+    }
+
+    _hasViewmodels(renderData) {
+        return !!(renderData.viewmodelObjects && renderData.viewmodelObjects.length);
+    }
+
+    _drawShadowMapDebug(camera) {
+        if (!lightingConstants.DEBUG.VISUALIZE_SHADOW_MAP || !camera) return;
+        this.glStateManager.setupState("shadowMapDebug");
+        this.debugRenderer.drawShadowMapDebug(camera);
+    }
+
+    // A mesh that has been drawn a few times is on the graphics card: an object that said so lets its triangles go, which for a
+    // detailed model are hundreds of megabytes. The array keeps its length and identity; the renderer knows the mesh by it.
+    _discardTriangles(objects) {
+        for (const o of objects || []) {
+            if (!o || !o.discardTriangles || !o.isStatic || o._trianglesDiscarded || !o.triangles) continue;
+            o._timesDrawn = (o._timesDrawn || 0) + 1;
+            if (o._timesDrawn > 2) {
+                o._trianglesDiscarded = true;
+                o.triangles.fill(null);
+            }
+        }
+    }
+
+    _renderFrame(renderData) {
         const { camera, renderableObjects, showDebugPanel, weatherSystem } = renderData;
 
         // Initialize the shadow textures before first use
@@ -115,13 +215,14 @@ class ActionRenderer3D {
 
         // No need to update shadow mapping separately - it's now handled by the light manager
 
-        // Auto-fit the directional shadow frustum to the camera (opt-in via SHADOW_PROJECTION.AUTO_FIT).
-        // lightManager.update() already built a light-space matrix from the static constants; when
-        // auto-fit is on we recompute it from the camera frustum and overwrite that result.
-        if (lightingConstants.SHADOW_PROJECTION.AUTO_FIT && camera && this.lightManager.isMainDirectionalLightEnabled()) {
+        // Where the main light's shadows go: round renderData.shadowFocus if the game chose, else over what the camera
+        // sees. With AUTO_FIT off they stay over the area they had last (a first frame still needs one).
+        if (camera && this.lightManager.isMainDirectionalLightEnabled()) {
             const mainLight = this.lightManager.getMainDirectionalLight();
             if (mainLight && mainLight.castsShadows && typeof ActionShadowFit !== "undefined") {
                 const csm = lightingConstants.AUTO_SHADOW.CSM;
+                const held = !lightingConstants.SHADOW_PROJECTION.AUTO_FIT;
+                const focus = renderData.shadowFocus || (held && mainLight.shadowArea) || null;
                 const fitOpts = {
                     distance: lightingConstants.SHADOW_PROJECTION.AUTO_FIT_DISTANCE.value,
                     near: camera.near || 1, // start the fit slice at the camera's actual near plane
@@ -139,7 +240,7 @@ class ActionRenderer3D {
                     maxPullback: lightingConstants.AUTO_SHADOW.MAX_AUTO_PULLBACK
                 };
 
-                if (csm && csm.ENABLED) {
+                if (csm && csm.ENABLED && !focus) {
                     // CSM path: split [near, distance] into cascades, fit each. The light builds a
                     // matrix + per-cascade bias for every slice; the shader picks one by view depth.
                     // CSM has its OWN range (decoupled from the single-map AUTO_FIT_DISTANCE); fall back
@@ -160,6 +261,7 @@ class ActionRenderer3D {
                 } else {
                     // Single-map path (CSM off): one fitted box, as before.
                     mainLight.csmEnabled = false;
+                    fitOpts.focus = focus;
                     const fit = ActionShadowFit.fitDirectional(camera, mainLight.getDirection(), fitOpts);
                     if (fit) {
                         mainLight.updateLightSpaceMatrix(fit);
@@ -242,6 +344,10 @@ class ActionRenderer3D {
 
         // MAIN RENDER PASS
         this.canvasManager.resetToDefaultFramebuffer();
+        if (this.finishRenderer.active) {       // the clear colour is a screen colour, and this picture holds light
+            const finish = this.finishRenderer, c = this.glStateManager.clearColor;
+            this.gl.clearColor(...FinishRenderer3D.toLight(c.slice(0, 3), finish.exposure, finish.tonemap), 0);
+        }
         this.canvasManager.clear();
 
         // Collect all objects into batch first
@@ -294,18 +400,30 @@ class ActionRenderer3D {
             this.programManager.setPointShadowsCompiled(pointShadowsLive);
             this.programManager.syncProceduralMaterials();     // a procedural material registered since the last build
 
+            const particles = [].concat(renderData.particles || [], renderData.viewmodelParticles && this._hasViewmodels(renderData) ? renderData.viewmodelParticles : []);
+            const frameLights = particles.length ? ActionParticles.sceneLights(particles, camera, this.particleLights) : [];
+            this.lightManager.setFrameLights(renderData.lights ? frameLights.concat(renderData.lights) : frameLights);
+
             const program = this.programManager.getObjectProgram();
             if (program) {
                 this.gl.useProgram(program);
                 this.lightManager.applyLightsToShader(program, this.glStateManager);
+                if (renderData.objectUniforms) renderData.objectUniforms(this.gl, program);
             }
         } catch (error) {
             console.error("Error setting up lights:", error);
         }
 
-        // The sky behind everything (SkyRenderer3D: drawn unless the profile hides it, or the game chose a flat clearColor
+        // The game's own sky, if it brought one
+        if (camera && renderData.sky) {
+            this.glStateManager.setupState("sky");
+            const canvas = this.gl.canvas;
+            renderData.sky(this.gl, camera, canvas.width / canvas.height);
+            this.gl.bindVertexArray(null);
+        }
+        // Otherwise the sky behind everything (SkyRenderer3D: drawn unless the profile hides it, or the game chose a flat clearColor
         // and the profile sets no sky of its own)
-        if (camera && this.programManager.getCurrentVariant() !== "virtualboy") {
+        else if (camera && this.programManager.getCurrentVariant() !== "virtualboy") {
             this.glStateManager.setupState("sky");
             const canvas = this.gl.canvas;
             this.skyRenderer.render(camera, this.lightManager.constants, canvas.width / canvas.height, !!renderData.clearColor);
@@ -351,7 +469,7 @@ class ActionRenderer3D {
         }
 
         // Draw the sun (only if directional light is enabled)
-        if (this.lightManager.isMainDirectionalLightEnabled() && this._sunSprite) {
+        if (this.lightManager.isMainDirectionalLightEnabled() && this._sunSprite && !renderData.sky) {
             const d = lightingConstants.LIGHT_DIRECTION;
             const len = Math.sqrt(d.x*d.x + d.y*d.y + d.z*d.z) || 1;
             // Direction-only: place sun at fixed distance from origin (no camera offset) so it
@@ -376,7 +494,8 @@ class ActionRenderer3D {
             ], camera.up.toArray());
 
             this.glStateManager.setupState("sun");
-            this.spriteRenderer.render([this._sunSprite], camera, sunProj, sunView);
+            // (it stays behind everything, also for a camera that sees less far than the sun hangs)
+            this.spriteRenderer.render([this._sunSprite], camera, sunProj, sunView, Math.max(ActionCamera.farOf(camera), SUN_DIST * 1.01));
         }
 
         // Render sprites (ActionSprite3D objects - both billboard and non-billboard)
@@ -388,13 +507,7 @@ class ActionRenderer3D {
 
             // Create projection matrix using same parameters as ObjectRenderer3D for consistent depth values
             const aspectRatio = Game.WIDTH / Game.HEIGHT;
-            Matrix4.perspective(
-                projectionMatrix,
-                camera.fov,
-                aspectRatio,
-                0.1, // Same near plane as ObjectRenderer3D
-                10000.0 // Same far plane as ObjectRenderer3D
-            );
+            ActionCamera.projection(camera, aspectRatio, projectionMatrix);
 
             // Create view matrix
             Matrix4.lookAt(viewMatrix, camera.position.toArray(), camera.target.toArray(), camera.up.toArray());
@@ -403,11 +516,19 @@ class ActionRenderer3D {
             this.spriteRenderer.render(spriteObjects, camera, projectionMatrix, viewMatrix);
         }
 
-        // Shadow map visualization (render last so it's always on top)
-        if (lightingConstants.DEBUG.VISUALIZE_SHADOW_MAP && camera) {
-            this.glStateManager.setupState("shadowMapDebug");
-            this.debugRenderer.drawShadowMapDebug(camera);
+        // Particles: after everything solid, see-through or wet
+        // (While the picture is being finished they come after its reflections, in FinishRenderer3D.end. Unless there is a
+        // viewmodel, which has to go on top of them)
+        if (camera && renderData.particles && !(this.finishRenderer.active && !this._hasViewmodels(renderData))) {
+            this.glStateManager.setupState("particles");
+            const view = ActionParticles.viewOf(camera, Game.WIDTH / Game.HEIGHT);
+            const how = this.finishRenderer.active ? { display: false, logDepth: !this.finish.linearDepth, sceneDepth: this.finishRenderer.copyDepth() } : {};
+            for (const particles of [].concat(renderData.particles)) particles.draw(this.gl, view, how);
+            this.glStateManager.setupState("object");      // (depth writes back on: the next clear needs them)
         }
+
+        // Shadow map visualization (render last so it's always on top)
+        if (!this.finishRenderer.active) this._drawShadowMapDebug(camera);
 
         // FPS VIEWMODEL PASS (ADDITIVE / OPT-IN).
         // Only runs when a caller passes renderData.viewmodelObjects. Draws those objects
@@ -416,7 +537,19 @@ class ActionRenderer3D {
         // objects are completely unaffected.
         if (camera && renderData.viewmodelObjects && renderData.viewmodelObjects.length > 0) {
             this.glStateManager.setupState("object");
-            this.objectRenderer.renderViewmodels(renderData.viewmodelObjects, camera, renderData.viewmodelOptions || {});
+            if (this.finishRenderer.active) this.finishRenderer.keepWorldDepth();
+            const lens = renderData.viewmodelOptions || {};
+            this.objectRenderer.renderViewmodels(renderData.viewmodelObjects, camera, lens);
+            if (renderData.viewmodelParticles) {
+                // through the viewmodel's projection, tested against the viewmodel's own depth
+                const finishing = this.finishRenderer.active, linear = finishing && !!this.finish.linearDepth;
+                const eye = { position: camera.position, target: camera.target, up: camera.up, fov: lens.fov ?? camera.fov, near: lens.near ?? 0.05, far: lens.far ?? 1000 };
+                const view = ActionParticles.viewOf(eye, Game.WIDTH / Game.HEIGHT);
+                view.far = ActionCamera.farOf(camera);          // (what the object shader measures its depth against)
+                this.glStateManager.setupState("particles");
+                for (const p of [].concat(renderData.viewmodelParticles)) p.draw(this.gl, view, { display: !finishing, logDepth: !linear });
+                this.glStateManager.setupState("object");
+            }
         }
     }
 

@@ -89,8 +89,9 @@ class WaterRenderer3D {
 
     render(camera, currentTime, ocean) {
         this.gl.useProgram(this.waterProgram);
+        if (this.programManager.finish) this.programManager.finish.setUniforms(this.waterProgram);
 
-        const projection = Matrix4.perspective(Matrix4.create(), camera.fov, Game.WIDTH / Game.HEIGHT, 0.1, 10000.0);
+        const projection = ActionCamera.projection(camera, Game.WIDTH / Game.HEIGHT);
         const view = Matrix4.create();
         Matrix4.lookAt(view, camera.position.toArray(), camera.target.toArray(), camera.up.toArray());
         const model = Matrix4.create();
@@ -120,7 +121,7 @@ class WaterRenderer3D {
         // Set far plane for logarithmic depth
         const farPlaneLoc = this.gl.getUniformLocation(this.waterProgram, "uFarPlane");
         if (farPlaneLoc !== -1 && farPlaneLoc !== null) {
-            this.gl.uniform1f(farPlaneLoc, 10000.0);
+            this.gl.uniform1f(farPlaneLoc, ActionCamera.farOf(camera));
         }
 
         // Add new water configuration uniforms

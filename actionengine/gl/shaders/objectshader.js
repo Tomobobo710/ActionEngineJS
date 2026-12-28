@@ -842,6 +842,8 @@ ${calls}    }`;
     ${SkyRenderer3D.GLSL}
     uniform float uExposure;          // pre-tonemap exposure multiplier
     uniform bool uTonemapEnabled;     // ACES filmic tonemap on output
+    uniform bool uFinishing;          // write light as it is: FinishRenderer3D does exposure, tonemap and sRGB once, at the end
+    uniform bool uSolidPass;          // ... and, for solid things, how much of a mirror this is in the alpha
     uniform float uShadowDarkness;
 
     // Structures to hold light data
@@ -1328,13 +1330,24 @@ ${ObjectShader.proceduralGLSL()}
         }
 
         // Linear HDR -> display: exposure, optional ACES filmic tonemap, then sRGB encode.
-        color *= uExposure;
-        if (uTonemapEnabled) {
-            color = acesTonemap(color);
+        if (!uFinishing) {
+            color *= uExposure;
+            if (uTonemapEnabled) {
+                color = acesTonemap(color);
+            }
+            color = linearToSRGB(color);
         }
-        color = linearToSRGB(color);
 
         fragColor = vec4(color, finalAlpha * uObjectAlpha);
+        if (uFinishing && uSolidPass) {
+            // the part of the sky it reflects (above), fading out for rough surfaces: those show a blur nobody can look things up in
+            float mirror = dot(baseF0 * envAB.x + envAB.y, vec3(1.0 / 3.0)) * occlusion * horizonFade * skyVisible * (1.0 - smoothstep(0.25, 0.6, roughness));
+            if (coatRow.r > 0.0) {
+                vec2 coatAB = envBRDF(max(dot(normalize(vNormal), V), 0.0), clamp(coatRow.g, 0.03, 1.0));
+                mirror = max(mirror, coatRow.r * (0.04 * coatAB.x + coatAB.y) * occlusion * skyVisible * (1.0 - smoothstep(0.25, 0.6, coatRow.g)));
+            }
+            fragColor.a = clamp(mirror, 0.0, 1.0);
+        }
         
         // Logarithmic depth buffer encoding
         // Increases precision for distant fragments

@@ -81,9 +81,10 @@ class LineShader {
     
     uniform vec3 uColor;
     uniform float uFarPlane;  // For logarithmic depth
+    ${FinishRenderer3D.DISPLAY_GLSL}
     
     void main() {
-        fragColor = vec4(uColor, 1.0);
+        fragColor = vec4(toOutput(uColor), uFinishing ? 0.0 : 1.0);     // (while finishing, alpha is how much of a mirror it is)
         
         // Logarithmic depth buffer encoding
         float logDepth = log2(vFragDepth) / log2(uFarPlane + 1.0);

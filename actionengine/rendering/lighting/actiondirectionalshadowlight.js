@@ -362,15 +362,13 @@ class ActionDirectionalShadowLight extends ActionLight {
      * @param {Object} sceneBounds - Optional scene bounding box (min, max vectors) for automatic fitting
      */
     updateLightSpaceMatrix(fit) {
-        // Two paths:
-        //  - fit provided (from ActionShadowFit, when SHADOW_PROJECTION.AUTO_FIT is on): use the
-        //    fitted ortho box + camera-tracking eye. `fit.eye` is the shadow camera position; it is
-        //    deliberately NOT written back to this.position, which stays the visual sun location.
-        //  - no fit: the original behaviour — static SHADOW_PROJECTION constants, eye at this.position.
+        // fit: from ActionShadowFit, always. `fit.eye` is the shadow camera position; it is deliberately NOT
+        // written back to this.position, which stays the visual sun location.
         let left, right, bottom, top, near, far, eyeArr, upVector;
 
-        // Remember the fit (or lack of one) so the frustum visualizer can draw the box actually in use.
-        this._lastFit = fit || null;
+        // Remember the fit so the frustum visualizer can draw the box actually in use.
+        this._lastFit = fit;
+        this.shadowArea = { center: fit.center, radius: fit.radius };   // where the shadows are now (kept by autoFit: false)
 
         left = fit.left;
         right = fit.right;

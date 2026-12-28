@@ -108,11 +108,10 @@ class UniformBufferManager {
         }
         gl.bufferSubData(gl.UNIFORM_BUFFER, 0, identityMatrices);
 
-        // Assign unique binding point for this object
-        const bindingPoint = this.nextBindingPoint++;
-
-        // Bind to binding point
-        gl.bindBufferBase(gl.UNIFORM_BUFFER, bindingPoint, buffer);
+        // All animated objects share one binding point: a context has only a few dozen (MAX_UNIFORM_BUFFER_BINDINGS), so one each
+        // breaks every object past that number. bindAnimatedObjectUBO puts the right buffer on it before each draw.
+        if (this.animatedPoint === undefined) this.animatedPoint = this.nextBindingPoint++;
+        const bindingPoint = this.animatedPoint;
 
         // Store UBO info
         this.ubos.set(objectId, {
@@ -163,7 +162,8 @@ class UniformBufferManager {
             return;
         }
 
-        // Connect shader uniform block to binding point
+        // Put this object's buffer on the shared binding point, and connect the shader's block to it
+        gl.bindBufferBase(gl.UNIFORM_BUFFER, uboInfo.bindingPoint, uboInfo.buffer);
         if (info.point !== uboInfo.bindingPoint) {
             gl.uniformBlockBinding(program, info.index, uboInfo.bindingPoint);
             info.point = uboInfo.bindingPoint;

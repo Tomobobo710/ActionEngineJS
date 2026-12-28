@@ -47,9 +47,10 @@ class WeatherRenderer3D {
 
         // Use particle shader
         this.gl.useProgram(this.particleProgram);
+        if (this.programManager.finish) this.programManager.finish.setUniforms(this.particleProgram);
 
         // Set matrices
-        const projection = Matrix4.perspective(Matrix4.create(), camera.fov, Game.WIDTH / Game.HEIGHT, 0.1, 10000.0);
+        const projection = ActionCamera.projection(camera, Game.WIDTH / Game.HEIGHT);
         const view = Matrix4.create();
         Matrix4.lookAt(view, camera.position.toArray(), camera.target.toArray(), camera.up.toArray());
 
@@ -58,7 +59,7 @@ class WeatherRenderer3D {
 
         // Set far plane for logarithmic depth
         if (this.particleLocations.farPlane) {
-            this.gl.uniform1f(this.particleLocations.farPlane, 10000.0);
+            this.gl.uniform1f(this.particleLocations.farPlane, ActionCamera.farOf(camera));
         }
 
         // Update and bind position buffer

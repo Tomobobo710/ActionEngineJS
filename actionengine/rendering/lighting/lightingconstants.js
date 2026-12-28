@@ -117,7 +117,9 @@ class LightingConstants {
 
         // Shadow projection settings
         this.SHADOW_PROJECTION = {
-            AUTO_FIT: true, // Automatically fit shadow frustum to the camera view (see ActionShadowFit)
+            AUTO_FIT: true, // Fit the shadows to the camera view every frame (see ActionShadowFit). false: they stay over
+                            // the area they covered last (the first frame's, if it was never on). A game that wants to
+                            // choose the area passes shadowFocus to render() instead.
             AUTO_FIT_DISTANCE: {
                 value: 25, // how far out from the camera shadows are fit (the shadow range) — meters
                 min: 2,
@@ -132,12 +134,6 @@ class LightingConstants {
                 min: 0,
                 max: 500,
                 step: 1
-            },
-            DISTANCE_MULTIPLIER: {
-                value: 100, // Multiplier for light target distance
-                min: 10,
-                max: 10000,
-                step: 10
             }
         };
 

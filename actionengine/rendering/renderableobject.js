@@ -17,6 +17,7 @@ class RenderableObject {
 
         // Optimization properties
         this.isStatic = true; // Default to true; renderer will bake geometry on first frame
+        this.discardTriangles = false; // true: let the triangles go once the mesh is on the graphics card (big static meshes nobody asks about again)
 
         // Internal Euler state for standard rotation handling (Radians)
         this._rotationX = 0;

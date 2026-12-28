@@ -131,6 +131,7 @@ class WaterShader {
          uniform float uFarPlane;  // For logarithmic depth
          
          out vec4 fragColor;
+         ${FinishRenderer3D.DISPLAY_GLSL}
          
          void main() {
              vec3 viewDir = normalize(uCameraPos - vPosition);
@@ -146,7 +147,7 @@ class WaterShader {
              
              float alpha = mix(0.6, 0.9, fresnel);
              
-             fragColor = vec4(finalColor, alpha);
+             fragColor = vec4(toOutput(finalColor), alpha);
              
              // Logarithmic depth buffer encoding (match other shaders)
              float logDepth = log2(vFragDepth) / log2(uFarPlane + 1.0);

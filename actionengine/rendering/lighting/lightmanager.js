@@ -22,6 +22,7 @@ class LightManager {
         // Storage for different light types
         this.directionalLights = [];
         this.pointLights = [];
+        this.frameLights = []; // extra point lights for the frame being drawn (see setFrameLights)
         this.spotLights = [];
 
         // Light data textures
@@ -203,6 +204,16 @@ class LightManager {
         this._lightConfigCache = null; // Invalidate config cache
 
         return light;
+    }
+
+    /**
+     * Extra point lights for the next frame, on top of the ones made with createPointLight: plain data, no shadows, nothing
+     * to create or dispose of. The renderer uses this for the light of particles.
+     * @param {{position: number[], color: number[], intensity: number, radius: number}[]} lights - intensity: 1 if left out
+     */
+    setFrameLights(lights) {
+        if (lights.length || this.frameLights.length) this.lightDataDirty = true;
+        this.frameLights = lights;
     }
 
     /**
@@ -422,7 +433,7 @@ class LightManager {
 
         // -- Set Light Counts --
         if (locs.dirLightCount !== null) gl.uniform1i(locs.dirLightCount, this.directionalLights.length);
-        if (locs.pointLightCount !== null) gl.uniform1i(locs.pointLightCount, this.pointLights.length);
+        if (locs.pointLightCount !== null) gl.uniform1i(locs.pointLightCount, this.pointLights.length + this.frameLights.length);
         if (locs.spotLightCount !== null) gl.uniform1i(locs.spotLightCount, this.spotLights.length);
 
         // -- Set Texture Sizes --
@@ -432,7 +443,7 @@ class LightManager {
             gl.uniform2f(locs.dirLightTextureSize, textureWidth, 1);
         }
         if (locs.pointLightTextureSize !== null) {
-            const textureWidth = Math.max(1, this.pointLights.length * pixelsPerLight);
+            const textureWidth = Math.max(1, (this.pointLights.length + this.frameLights.length) * pixelsPerLight);
             gl.uniform2f(locs.pointLightTextureSize, textureWidth, 1);
         }
 
@@ -537,7 +548,9 @@ class LightManager {
             mainLight && mainLight.cascadeArrayTexture
                 ? mainLight.cascadeArrayTexture
                 : this._getDummyCascadeArray();
-        if (cascadeTex) {
+        // A custom object shader may not declare it (the default one does): look once, remember, and skip the bind then.
+        if (locs.shadowMapArray === undefined) locs.shadowMapArray = gl.getUniformLocation(program, "uShadowMapArray");
+        if (cascadeTex && locs.shadowMapArray !== null) {
             glStateManager.bindTextureWithUniform(
                 "directionalCascadeArray",
                 cascadeTex,
@@ -784,7 +797,8 @@ class LightManager {
         const gl = this.gl;
 
         // Skip if there are no point lights
-        if (this.pointLights.length === 0) {
+        const lightCount = this.pointLights.length + this.frameLights.length;
+        if (lightCount === 0) {
             return;
         }
 
@@ -795,7 +809,7 @@ class LightManager {
         // We'll use 3 horizontal pixels per light
 
         const pixelsPerLight = 3;
-        const textureWidth = Math.max(1, this.pointLights.length * pixelsPerLight);
+        const textureWidth = Math.max(1, lightCount * pixelsPerLight);
         const textureHeight = 1; // Just one row needed
 
         // Create a Float32Array to hold all light data
@@ -825,6 +839,12 @@ class LightManager {
             data[baseIndex + 10] = 0.0; // Padding
             data[baseIndex + 11] = 0.0; // Padding
         }
+
+        // This frame's extra lights come after them (so the first four keep their shadow slots)
+        this.frameLights.forEach((light, i) => {
+            const [x, y, z] = light.position, [r, g, b] = light.color;
+            data.set([x, y, z, 1.0, r, g, b, light.intensity === undefined ? 1.0 : light.intensity, light.radius, 0.0, 0.0, 0.0], (this.pointLights.length + i) * pixelsPerLight * 4);
+        });
 
         // Upload data to the texture
         gl.bindTexture(gl.TEXTURE_2D, this.pointLightDataTexture);

@@ -177,7 +177,7 @@ class ActionRenderer2D {
 			[view.position.x + view.forward.x, view.position.y + view.forward.y, view.position.z + view.forward.z],
 			view.up.toArray()
 		);
-		Matrix4.perspective(this.projMatrix, camera.fov, this.width / this.height, 0.1, 10000.0);
+		ActionCamera.projection(camera, this.width / this.height, this.projMatrix);
 
 		// Clear buffers
 		this.clearBuffers();

@@ -37,6 +37,11 @@ class GLStateManager {
             instanceData: 21,           // GPU instancing transforms (RGBA32F, 2 texels per instance)
             spriteTexture: 15,
             peelDepth: 16,              // depth peeling: the previous see-through layer's depth
+            finishDepth: 18,            // finishing (FinishRenderer3D): the scene's depth, for soft particles
+            finishColor: 22,            // finishing: the picture being worked on
+            finishBloom: 23,            // finishing: the glow
+            finishBlur: 19,             // finishing: the out-of-focus picture
+            finishFront: 26,            // finishing: the depth of a viewmodel drawn over the world
             peelColor: 17               // depth peeling: a peeled layer / the accumulated layers, while compositing
         };
 
@@ -76,6 +81,20 @@ class GLStateManager {
                 depthTest: true,
                 depthFunc: "LEQUAL",
                 depthMask: true,
+                cullFace: false
+            },
+            finish: {
+                blend: false,
+                depthTest: false,
+                depthMask: false,
+                cullFace: false
+            },
+            particles: {
+                blend: true,
+                blendFunc: { src: "ONE", dst: "ONE_MINUS_SRC_ALPHA" },     // light adds up; smoke hides what is behind it
+                depthTest: true,
+                depthFunc: "LEQUAL",
+                depthMask: false,
                 cullFace: false
             },
             sky: {
@@ -174,6 +193,7 @@ class GLStateManager {
     }
 
     _setClearColor(r, g, b, a = 1.0) {
+        this.clearColor = [r, g, b, a];
         this.gl.clearColor(r, g, b, a);
     }
 
@@ -185,7 +205,8 @@ class GLStateManager {
 
         const config = this._stateConfigs[rendererType];
 
-        this._setCapability("blend", config.blend);
+        // (solidIsSolid: FinishRenderer3D is using the picture's alpha for reflections, so solid things may not blend by theirs)
+        this._setCapability("blend", config.blend && !(this.solidIsSolid && rendererType === "object"));
 
         if (config.blendFunc) {
             this._setBlendFunc(config.blendFunc.src, config.blendFunc.dst);
@@ -283,10 +304,17 @@ class GLStateManager {
             const glSrc = this.gl[src];
             const glDst = this.gl[dst];
 
-            this.gl.blendFunc(glSrc, glDst);
+            // (alphaIsMirror: the same; what is drawn over a mirror only covers it up)
+            if (this.alphaIsMirror) this.gl.blendFuncSeparate(glSrc, glDst, this.gl.ZERO, this.gl.ONE_MINUS_SRC_ALPHA);
+            else this.gl.blendFunc(glSrc, glDst);
             this._currentState.blendSrc = src;
             this._currentState.blendDst = dst;
         }
+    }
+
+    /** Somebody changed the blend function behind our back: set it again next time, whatever it was. */
+    forgetBlendFunc() {
+        this._currentState.blendSrc = this._currentState.blendDst = null;
     }
 
     _setBlendFunc(src, dst) {

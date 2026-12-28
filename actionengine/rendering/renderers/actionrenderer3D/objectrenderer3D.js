@@ -486,6 +486,8 @@ class ObjectRenderer3D {
         // (in _drawEntryList, keyed by shader program to support variant switching)
 
         this._meshLibrary.set(meshId, mesh);
+        // remember which triangles this is, or a mesh with a _stableMeshId looks changed on its second draw and uploads again
+        this._lastTriangles.set(meshId, triangles);
     }
 
     /**
@@ -726,6 +728,7 @@ class ObjectRenderer3D {
         this._boundTextureArray = null;
 
         this._setFrameConstantUniforms(locs, prog, camera);
+        if (this.renderer.finishRenderer) this.renderer.finishRenderer.setSolid(prog, true);
 
         // Draw all opaque triangles from all objects first
         this._drawEntryList(this._drawQueue, locs, camera);
@@ -1063,7 +1066,7 @@ class ObjectRenderer3D {
             // aware — a caller with a scaled-down character (see Game.action_draw) sets camera.near from
             // the live scale each frame, same idea as viewmodelOptions.near, so nearby geometry isn't
             // clipped away by a near plane sized for a full-scale player.
-            Matrix4.perspective(this._uniformCache.matrices.projection, camera.fov, Game.WIDTH / Game.HEIGHT, camera.near || 0.1, 10000.0);
+            ActionCamera.projection(camera, Game.WIDTH / Game.HEIGHT, this._uniformCache.matrices.projection);
         }
         // _viewOverride mirrors _projectionOverride (used by the viewmodel pass): when set, the
         // caller supplies the exact view matrix instead of us rebuilding it from position/target.
@@ -1112,7 +1115,7 @@ class ObjectRenderer3D {
             gl.uniform3fv(locations.cameraPos, camera.position.toArray());
         }
         if (locations.farPlane !== -1 && locations.farPlane !== null) {
-            gl.uniform1f(locations.farPlane, 10000.0);
+            gl.uniform1f(locations.farPlane, ActionCamera.farOf(camera));
         }
         if (locations.time !== -1 && locations.time !== null) {
             gl.uniform1f(locations.time, this.renderer ? this.renderer.currentTime : 0);
@@ -1201,6 +1204,7 @@ class ObjectRenderer3D {
         if (locations.tonemapEnabled !== -1 && locations.tonemapEnabled !== null) {
             gl.uniform1i(locations.tonemapEnabled, C.TONEMAP ? 1 : 0);
         }
+        if (this.renderer.finishRenderer) this.renderer.finishRenderer.setUniforms(program);
 
         if (locations.shadowDarkness !== -1 && locations.shadowDarkness !== null) {
             const shadowDarkness =
@@ -1366,7 +1370,9 @@ class ObjectRenderer3D {
             const offset = i * 16;
             if (m) {
                 for (let j = 0; j < 16; j++) {
-                    flat[offset + j] = m[j] || (j % 5 === 0 ? 1 : 0); // Identity if undefined
+                    // Identity where there is nothing. A 0 is something: a bone turned by 90 degrees has them on the diagonal
+                    const v = m[j];
+                    flat[offset + j] = v === undefined || v !== v ? (j % 5 === 0 ? 1 : 0) : v;
                 }
             } else {
                 // Identity matrix
@@ -1409,6 +1415,7 @@ class ObjectRenderer3D {
         this._boundTextureArray = null;
         this.updateUniformCache(camera);
         this._setFrameConstantUniforms(locs, prog, camera);
+        if (this.renderer.finishRenderer) this.renderer.finishRenderer.setSolid(prog, false);
         // Only meshes with see-through triangles, and faded objects, take part.
         const list = this._transparentQueue.filter((e) => {
             if (e.alpha <= 0) return false;
@@ -1441,12 +1448,17 @@ class ObjectRenderer3D {
         const gl = this.gl;
         if (!locs.peelMode || !locs.peelPrevDepth) return false;    // a shader variant without peeling
         const P = this._peelTargets();
-        if (!P) return false;
+        const target = this.renderer.canvasManager.renderTarget;      // render({ target }), or null: the canvas
+        if (!P) {
+            if (target) gl.bindFramebuffer(gl.FRAMEBUFFER, target);       // (trying to make them unbound it)
+            return false;
+        }
+        if (target && !this._peelCanCopy(target, P)) return false;
         const gm = this.renderer.glStateManager;
         const W = P.w, H = P.h;
 
         // 1. the solid pass's depth
-        gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
+        gl.bindFramebuffer(gl.READ_FRAMEBUFFER, target);
         gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, P.solidFb);
         gl.blitFramebuffer(0, 0, W, H, 0, 0, W, H, gl.DEPTH_BUFFER_BIT, gl.NEAREST);
         // accumulation starts empty (the frame's clear colour is put back at the end: the state manager remembers it)
@@ -1482,8 +1494,9 @@ class ObjectRenderer3D {
             this._peelComposite(cur.color, colorUnit);
         }
         // 4. over the frame
-        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-        gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, target);
+        gm.forgetBlendFunc();
+        gm.setBlendFunc("ONE", "ONE_MINUS_SRC_ALPHA");
         this._peelComposite(P.accumColor, colorUnit);
 
         // leave the context as the "transparent" state config describes it
@@ -1491,7 +1504,7 @@ class ObjectRenderer3D {
         gl.uniform1i(locs.peelMode, 0);
         gl.activeTexture(gl.TEXTURE0 + peelUnit);
         gl.bindTexture(gl.TEXTURE_2D, null);
-        gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+        gm.setBlendFunc("SRC_ALPHA", "ONE_MINUS_SRC_ALPHA");
         gl.enable(gl.DEPTH_TEST);
         gl.depthFunc(gl.LEQUAL);
         gl.depthMask(true);
@@ -1504,7 +1517,9 @@ class ObjectRenderer3D {
         const gl = this.gl, W = gl.drawingBufferWidth, H = gl.drawingBufferHeight;
         let P = this._peelState;
         if (P && P.failed) return null;
-        if (P && P.w === W && P.h === H) return P;
+        // (while the picture is being finished its colours are light, and may be far over 1)
+        const light = !!(this.renderer.finishRenderer && this.renderer.finishRenderer.active);
+        if (P && P.w === W && P.h === H && P.light === light) return P;
         if (P) this._peelFree(P);
         // Making the textures binds each one to the ACTIVE unit. Put that unit's binding back afterwards: the state manager
         // still thinks its own texture is there (e.g. the point-light data), and a draw sampling a leftover target that is
@@ -1521,7 +1536,8 @@ class ObjectRenderer3D {
         const colorTex = () => {
             const t = gl.createTexture();
             gl.bindTexture(gl.TEXTURE_2D, t);
-            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, W, H, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+            if (light) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, W, H, 0, gl.RGBA, gl.HALF_FLOAT, null);
+            else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, W, H, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
             gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
             gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
             return t;
@@ -1533,7 +1549,7 @@ class ObjectRenderer3D {
             if (depth) gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_STENCIL_ATTACHMENT, gl.TEXTURE_2D, depth, 0);
             return f;
         };
-        P = { w: W, h: H, solidDepth: depthTex(), accumColor: colorTex(), layers: [] };
+        P = { w: W, h: H, light, solidDepth: depthTex(), accumColor: colorTex(), layers: [] };
         P.solidFb = fb(null, P.solidDepth);
         P.accumFb = fb(P.accumColor, null);
         for (let i = 0; i < 2; i++) { const color = colorTex(), depth = depthTex(); P.layers.push({ color, depth, fb: fb(color, depth) }); }
@@ -1568,6 +1584,22 @@ class ObjectRenderer3D {
         }
         this._peelState = P;
         return P;
+    }
+
+    // Can this target's depth be copied for peeling? Its format has to be DEPTH24_STENCIL8, like a canvas's. Asked once
+    // per target. If not, see-through things in it are drawn sorted (_drawSorted).
+    _peelCanCopy(target, P) {
+        const known = this._peelTargetsOk || (this._peelTargetsOk = new WeakMap());
+        if (known.has(target)) return known.get(target);
+        const gl = this.gl;
+        while (gl.getError() !== gl.NO_ERROR) { /* clear */ }
+        gl.bindFramebuffer(gl.READ_FRAMEBUFFER, target);
+        gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, P.solidFb);
+        gl.blitFramebuffer(0, 0, P.w, P.h, 0, 0, P.w, P.h, gl.DEPTH_BUFFER_BIT, gl.NEAREST);
+        const ok = gl.getError() === gl.NO_ERROR;
+        gl.bindFramebuffer(gl.FRAMEBUFFER, target);
+        known.set(target, ok);
+        return ok;
     }
 
     _peelFree(P) {
@@ -1677,6 +1709,7 @@ class ObjectRenderer3D {
         gl.clear(gl.DEPTH_BUFFER_BIT);
 
         this.drawObjects(camera); // opaque viewmodel triangles
+        if (this.renderer.finishRenderer && this.renderer.finishRenderer.active) this.renderer.glStateManager.setupState("transparent");
         this.drawTransparent(camera); // transparent + _finalizeFrame()
 
         this._projectionOverride = null;

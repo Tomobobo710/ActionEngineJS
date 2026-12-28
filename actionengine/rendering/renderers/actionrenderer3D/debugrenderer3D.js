@@ -252,15 +252,10 @@ class DebugRenderer3D {
             const lineVerts = new Float32Array([...start, ...end]);
 
             this.gl.useProgram(lineShader.program);
+            if (this.programManager.finish) this.programManager.finish.setUniforms(lineShader.program);
 
             // Set up matrices
-            const projection = Matrix4.perspective(
-                Matrix4.create(),
-                camera.fov,
-                Game.WIDTH / Game.HEIGHT,
-                0.1,
-                10000.0
-            );
+            const projection = ActionCamera.projection(camera, Game.WIDTH / Game.HEIGHT);
             const view = Matrix4.create();
             Matrix4.lookAt(view, camera.position.toArray(), camera.target.toArray(), camera.up.toArray());
 
@@ -290,7 +285,7 @@ class DebugRenderer3D {
             const farPlaneLocation =
                 lineShader.locations.farPlane || this.gl.getUniformLocation(lineShader.program, "uFarPlane");
             if (farPlaneLocation) {
-                this.gl.uniform1f(farPlaneLocation, 10000.0);
+                this.gl.uniform1f(farPlaneLocation, ActionCamera.farOf(camera));
             }
 
             // Buffer and draw the line

@@ -123,6 +123,7 @@ class SpriteShader {
          uniform float uFarPlane;   // For logarithmic depth
          
          out vec4 fragColor;
+         ${FinishRenderer3D.DISPLAY_GLSL}
          
          void main() {
              vec4 texColor = texture(uTexture, vTexCoord);
@@ -135,7 +136,7 @@ class SpriteShader {
                  discard;
              }
              
-             fragColor = finalColor;
+             fragColor = vec4(toOutput(finalColor.rgb), finalColor.a);
              
              // Logarithmic depth buffer encoding (match object shader)
              float logDepth = log2(vFragDepth) / log2(uFarPlane + 1.0);

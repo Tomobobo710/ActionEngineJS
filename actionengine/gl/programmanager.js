@@ -8,7 +8,8 @@ class ProgramManager {
         // Point-light shadow code in the object shader is compiled out (AE_NO_POINT_SHADOWS) while no point light
         // has a live shadow map. ActionRenderer3D flips this per frame via setPointShadowsCompiled(); each
         // variant is compiled at most twice (with and without), then served from _objectProgramCache.
-        this.pointShadowsCompiled = true;
+        // (Without them first: most scenes never need them, and the shader is a big one to compile for nothing)
+        this.pointShadowsCompiled = false;
 
         // Store shader programs
         this.objectProgram = null;

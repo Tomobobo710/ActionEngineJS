@@ -66,6 +66,7 @@ class ParticleShader {
         out vec4 fragColor;
          uniform int uParticleType;
          uniform float uFarPlane;  // For logarithmic depth
+         ${FinishRenderer3D.DISPLAY_GLSL}
          void main() {
              vec2 coord = gl_PointCoord * 2.0 - 1.0;
              if (uParticleType == 1 || uParticleType == 2) {  // Rain types
@@ -80,6 +81,8 @@ class ParticleShader {
                  if (r > 1.0) discard;
                  fragColor = vColor;
              }
+             
+             fragColor.rgb = toOutput(fragColor.rgb);
              
              // Logarithmic depth buffer encoding
              float logDepth = log2(vFragDepth) / log2(uFarPlane + 1.0);

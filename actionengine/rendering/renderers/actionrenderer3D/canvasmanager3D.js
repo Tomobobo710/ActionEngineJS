@@ -10,6 +10,10 @@ class CanvasManager3D {
         this.xrFramebuffer = null;
         this.suppressClear = false; // lets the XR loop clear the shared stereo framebuffer
 
+        // render({ target }) sets this for the length of one frame: a framebuffer of the game's own to draw into.
+        // null = the canvas (or the headset).
+        this.renderTarget = null;
+
         this.initializeContext();
     }
 
@@ -31,7 +35,7 @@ class CanvasManager3D {
     }
 
     resetToDefaultFramebuffer() {
-        this.gl.bindFramebuffer(this.gl.FRAMEBUFFER, this.xrFramebuffer);
+        this.gl.bindFramebuffer(this.gl.FRAMEBUFFER, this.renderTarget || this.xrFramebuffer);
     }
     
     setClearColor(r, g, b, a = 1.0) {
