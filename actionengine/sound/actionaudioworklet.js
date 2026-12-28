@@ -118,11 +118,32 @@ function ActionAudioWorkletModule() {
         return t;
     }
 
+    // One sample of a wavetable voice: tbls = band-limited tables (one per frame), pos = where
+    // the morph is (0..1, first frame to last), ph = phase (cycles).
+    function tableY(tbls, ph, pos) {
+        const z = ph * TABLE_SIZE, i0 = z | 0, j = i0 & TABLE_MASK, fr = z - i0;
+        const A = tbls[0];
+        if (tbls.length === 1) return A[j] + (A[j + 1] - A[j]) * fr;
+        const q = pos * (tbls.length - 1), k = Math.min(tbls.length - 2, q | 0), w = q - k;
+        const P = tbls[k], Q = tbls[k + 1];
+        const ya = P[j] + (P[j + 1] - P[j]) * fr, yb = Q[j] + (Q[j + 1] - Q[j]) * fr;
+        return ya + (yb - ya) * w;
+    }
+
     // AudioParam-style linear ramp { T, dt, from, to } (seconds); before T it holds `pre`
     // (or `from`), after T + dt it holds `to`.
     function rampAt(r, t) {
         if (t < r.T) return r.pre !== undefined ? r.pre : r.from;
         if (!(r.dt > 0)) return r.to;
+        if (r.kT !== undefined) {                     // corners: from -> kv at kT [-> k2v at k2T] -> to at T + dt
+            if (t < r.kT) return r.from + ((r.kv - r.from) * (t - r.T)) / (r.kT - r.T);
+            const e = r.T + r.dt;
+            if (r.k2T !== undefined) {
+                if (t < r.k2T) return r.kv + ((r.k2v - r.kv) * (t - r.kT)) / (r.k2T - r.kT);
+                return t >= e ? r.to : r.k2v + ((r.to - r.k2v) * (t - r.k2T)) / (e - r.k2T);
+            }
+            return t >= e ? r.to : r.kv + ((r.to - r.kv) * (t - r.kT)) / (e - r.kT);
+        }
         const f = (t - r.T) / r.dt;
         return f >= 1 ? r.to : r.from + (r.to - r.from) * f;
     }
@@ -139,6 +160,19 @@ function ActionAudioWorkletModule() {
         for (let m = 0; m < 16; m++) w[m] /= sum;
         return w;
     })();
+    // PWM: a pulse as the difference of two band-limited saws, the second `duty` of a cycle
+    // behind (same as the node engine's saw minus delayed saw).
+    function pwmY(ph, fs, duty) {
+        const d = duty < 0.02 ? 0.02 : duty > 0.98 ? 0.98 : duty;
+        const af = Math.abs(fs);
+        const tb = WAVES[2][PICK[Math.max(1, af > 0 ? Math.min(MAX_PARTIALS, Math.floor(sampleRate / 2 / af)) : MAX_PARTIALS)]];
+        let p2 = ph - d;
+        if (p2 < 0) p2 += 1;
+        const z1 = ph * TABLE_SIZE, i1 = z1 | 0, j1 = i1 & TABLE_MASK;
+        const z2 = p2 * TABLE_SIZE, i2 = z2 | 0, j2 = i2 & TABLE_MASK;
+        return 0.5 * ((tb[j1] + (tb[j1 + 1] - tb[j1]) * (z1 - i1)) - (tb[j2] + (tb[j2 + 1] - tb[j2]) * (z2 - i2)));
+    }
+
     function makeOS() { return { x: new Float64Array(16), o: new Float64Array(16), e: new Float64Array(8) }; }
     function shapeCurve(c, x) {
         const N = c.length, v = ((N - 1) / 2) * (x + 1);
@@ -178,6 +212,16 @@ function ActionAudioWorkletModule() {
         d.fR = { ...d.fL };
         return d;
     }
+    // bandDrive: split into low / mid / high (Butterworth crossovers), distort the mid and high bands
+    // separately, keep the low clean (a multiband distortion, like Ohmicide)
+    function bandStep(B, ch, x) {
+        const S = B.st[ch];
+        const lo = bqStep(S.lo, x), below = bqStep(S.hi, x), hi = x - below, mid = below - lo;
+        let out = lo * B.low;
+        out += B.midC ? shapeOS(S.mOS, mid, B.midC) : mid;
+        out += B.highC ? shapeOS(S.hOS, hi, B.highC) : hi;
+        return out;
+    }
     function bqStep(f, x) {
         const y = f.fb0 * x + f.fb1 * f.fx1 + f.fb2 * f.fx2 - f.fa1 * f.fy1 - f.fa2 * f.fy2;
         f.fx2 = f.fx1; f.fx1 = x; f.fy2 = f.fy1; f.fy1 = y;
@@ -190,6 +234,7 @@ function ActionAudioWorkletModule() {
             d.frames += (d.target - d.frames) * DELAY_GLIDE;
             let rp = d.w - d.frames;
             if (rp < 0) rp += max;
+            if (rp >= max) rp -= max;          // -1e-13 + max rounds to max exactly: wrap it, or buf[max] reads undefined (NaN)
             const k = rp | 0, f = rp - k, k1 = k + 1 < max ? k + 1 : 0;
             const yl = bqStep(d.fL, L[k] + (L[k1] - L[k]) * f);
             const yr = bqStep(d.fR, R[k] + (R[k1] - R[k]) * f);
@@ -202,8 +247,197 @@ function ActionAudioWorkletModule() {
         }
     }
 
+    // Tracker reverb (song.reverb): the same comb / allpass network as the node engine's
+    // _makeNodeReverb, sample by sample.
+    function makeTrkReverb(rv) {
+        const lay = ActionTracker._reverbLayout(rv, sampleRate);
+        const lp = () => { const f = { fb0: 1, fb1: 0, fb2: 0, fa1: 0, fa2: 0, fx1: 0, fx2: 0, fy1: 0, fy2: 0 }; biquad(f, "lowpass", rv.damp, -3.01, 0); return f; };
+        const side = (S, fbs) => ({
+            combs: S.combs.map((D, i) => ({ b: new Float32Array(D), i: 0, fb: fbs[i], f: lp() })),
+            aps: S.aps.map((D) => ({ b: new Float32Array(D), i: 0 }))
+        });
+        return { lay, L: side(lay.L, lay.fbL), R: side(lay.R, lay.fbR), pre: lay.pre ? { b: new Float32Array(lay.pre), i: 0 } : null };
+    }
+    function revSide(S, x) {
+        let s = 0;
+        for (const c of S.combs) {
+            const out = c.b[c.i];
+            c.b[c.i] = x + c.fb * bqStep(c.f, out);
+            if (++c.i >= c.b.length) c.i = 0;
+            s += out;
+        }
+        for (const a of S.aps) {
+            const bo = a.b[a.i];
+            a.b[a.i] = s + 0.5 * bo;
+            if (++a.i >= a.b.length) a.i = 0;
+            s = bo - s;
+        }
+        return s;
+    }
+    function runTrkReverb(r, inL, inR, TL, TR, hg, r0, r1) {
+        const { inGain, wet, w1, w2 } = r.lay, P = r.pre;
+        for (let i = r0; i < r1; i++) {
+            let x = (inL[i] + inR[i]) * 0.5 * inGain;
+            if (P) { const y = P.b[P.i]; P.b[P.i] = x; if (++P.i >= P.b.length) P.i = 0; x = y; }
+            const l = revSide(r.L, x), rr = revSide(r.R, x);
+            TL[i] += (w1 * l + w2 * rr) * wet * hg[i];
+            TR[i] += (w1 * rr + w2 * l) * wet * hg[i];
+        }
+    }
+
+    // Channel inserts (chorus / flanger / phaser): node engine's _makeNodeInserts, per sample.
+    function makeChain(cfg, t0) {
+        const specs = ActionTracker._insertSpecs(cfg) || [], eq = ActionTracker._eqSpec(cfg.eq), comp = ActionTracker._compSpec(cfg.comp);
+        const duck = ActionTracker._duckSpec(cfg.duck);
+        if (!specs.length && !eq && !comp && !duck) return null;
+        const bq = (b) => { const f = { fb0: 1, fb1: 0, fb2: 0, fa1: 0, fa2: 0, fx1: 0, fx2: 0, fy1: 0, fy2: 0 }; biquad(f, b.type, b.f, b.Q, b.gain); return f; };
+        return {
+            t0, L: new Float32Array(128), R: new Float32Array(128),
+            eq: eq ? eq.map((b) => [bq(b), bq(b)]) : null,
+            comp: comp ? { ...comp, env: 0, aA: Math.exp(-1 / (comp.attack * sampleRate)), aR: Math.exp(-1 / (comp.release * sampleRate)) } : null,
+            duck: duck ? { g: 1, ev: [] } : null,
+            fx: specs.map((s) => s.kind === "amp"
+                ? { s, g: 1 / Math.sqrt(s.k), gT: 1 / Math.sqrt(s.k), gK: Math.exp(-1 / (0.3 * sampleRate)),
+                    pre: [0, 1].map(() => s.pre.map(bq)), cab: [0, 1].map(() => s.cab.map(bq)),
+                    prev: [0, 0], ix: [0, 0], iy: [0, 0], ia: Math.exp(-2 * Math.PI * s.inter / (4 * sampleRate)) }
+                : s.kind === "ott"
+                ? { s, mk: 0.3 * (1 - 1 / s.down) * -s.thr, env: [0, 0, 0], aA: Math.exp(-1 / (s.attack * sampleRate)), aR: Math.exp(-1 / (s.release * sampleRate)),
+                    sides: [0, 1].map(() => { const ch = (type, f) => [0, 1].map(() => bq({ type, f, Q: -3.0103 })); return { lp: ch("lowpass", s.lo), rs: ch("highpass", s.lo), mp: ch("lowpass", s.hi), hp: ch("highpass", s.hi) }; }) }
+                : s.kind === "mod"
+                ? { s, buf: [new Float32Array(Math.ceil(0.2 * sampleRate)), new Float32Array(Math.ceil(0.2 * sampleRate))], w: 0 }
+                : { s, ap: [0, 1].map(() => Array.from({ length: s.stages }, () => ({ fb0: 1, fb1: 0, fb2: 0, fa1: 0, fa2: 0, fx1: 0, fx2: 0, fy1: 0, fy2: 0 }))), cur: [-1, -1] })
+        };
+    }
+    function runInserts(ins, TL, TR, hg, r0, r1, blockStart) {
+        const sr = sampleRate;
+        for (let i = r0; i < r1; i++) {
+            const t = (blockStart + i) / sr - ins.t0;
+            let l = ins.L[i], r = ins.R[i];
+            for (const f of ins.fx) {
+                const s = f.s;
+                if (s.kind === "amp") {                    // guitar amp: pre -> preamp -> power amp (4x oversampled) -> cabinet
+                    f.g = f.gT + (f.g - f.gT) * f.gK;           // the output level _ampAuto asks for, smoothed
+                    const io = [l, r];
+                    for (let side = 0; side < 2; side++) {
+                        let x = io[side];
+                        for (const q of f.pre[side]) x = bqStep(q, x);
+                        // 4x: four points from the last sample to this one, each through both stages
+                        // (with the one-pole low cut between them), averaged back down
+                        const p = f.prev[side];
+                        let acc = 0, ix = f.ix[side], iy = f.iy[side];
+                        for (let k = 1; k <= 4; k++) {
+                            const u = ActionTracker._ampShape(p + (x - p) * k * 0.25, s.k, s.bias);
+                            iy = f.ia * (iy + u - ix); ix = u;
+                            acc += ActionTracker._ampShape2(iy, s.k2);
+                        }
+                        f.ix[side] = ix; f.iy[side] = iy; f.prev[side] = x;
+                        let y = acc * 0.25;
+                        for (const q of f.cab[side]) y = bqStep(q, y);
+                        io[side] = io[side] * (1 - s.mix) + y * f.g * s.level * s.mix;
+                    }
+                    l = io[0]; r = io[1];
+                    continue;
+                }
+                if (s.kind === "ott") {                    // three bands, each lifted when quiet and squashed when loud
+                    const xs = [l, r], B = [null, null];
+                    for (let side = 0; side < 2; side++) {
+                        const x = xs[side], st = f.sides[side];
+                        const lo = bqStep(st.lp[1], bqStep(st.lp[0], x)), rest = bqStep(st.rs[1], bqStep(st.rs[0], x));
+                        B[side] = [lo, bqStep(st.mp[1], bqStep(st.mp[0], rest)), bqStep(st.hp[1], bqStep(st.hp[0], rest))];
+                    }
+                    let wl = 0, wr = 0;
+                    for (let k = 0; k < 3; k++) {
+                        const pk = Math.max(Math.abs(B[0][k]), Math.abs(B[1][k]));
+                        f.env[k] = pk > f.env[k] ? f.aA * f.env[k] + (1 - f.aA) * pk : f.aR * f.env[k] + (1 - f.aR) * pk;
+                        const lv = 20 * Math.log10(f.env[k] + 1e-9);
+                        let gdb = 0;
+                        if (lv > s.thr) gdb = (1 / s.down - 1) * (lv - s.thr);
+                        else if (lv > s.gate) gdb = Math.min(s.maxUp, (1 - 1 / s.up) * (s.thr - lv));
+                        const gg = Math.pow(10, (gdb + s.out + f.mk) / 20);
+                        wl += B[0][k] * gg; wr += B[1][k] * gg;
+                    }
+                    l = l * (1 - s.mix) + wl * s.mix; r = r * (1 - s.mix) + wr * s.mix;
+                    continue;
+                }
+                const ph = TWO_PI * s.rate * (t < 0 ? 0 : t), lfo = [Math.sin(ph), Math.cos(ph)];
+                const io = [l, r];
+                for (let side = 0; side < 2; side++) {
+                    const x = io[side];
+                    let y;
+                    if (s.kind === "mod") {
+                        const B = f.buf[side], N = B.length;
+                        B[f.w] = x;
+                        const dly = (s.delay + s.depth * lfo[side]) * sr;
+                        let rp = f.w - dly;
+                        while (rp < 0) rp += N;
+                        if (rp >= N) rp -= N;          // a hair below zero + N rounds to N: wrap, or B[N] is undefined (NaN)
+                        const k = rp | 0, fr = rp - k, k1 = k + 1 < N ? k + 1 : 0;
+                        y = B[k] + (B[k1] - B[k]) * fr;
+                    } else {
+                        const fc = Math.max(20, s.center + s.depth * lfo[side]);
+                        const st = f.ap[side];
+                        if (((blockStart + i) & 7) === 0 || f.cur[side] < 0) {
+                            f.cur[side] = fc;
+                            biquadCoef(st[0], "allpass", fc, s.Q, 0);
+                            for (let k = 1; k < st.length; k++) { st[k].fb0 = st[0].fb0; st[k].fb1 = st[0].fb1; st[k].fb2 = st[0].fb2; st[k].fa1 = st[0].fa1; st[k].fa2 = st[0].fa2; }
+                        }
+                        y = x;
+                        for (const q of st) y = bqStep(q, y);
+                    }
+                    io[side] = x * (1 - s.mix) + y * s.mix;
+                }
+                for (const ff of ins.fx) if (ff.s.kind === "mod" && ff === f) ff.w = ff.w + 1 >= ff.buf[0].length ? 0 : ff.w + 1;
+                l = io[0]; r = io[1];
+            }
+            if (ins.eq) for (const [fl, fr] of ins.eq) { l = bqStep(fl, l); r = bqStep(fr, r); }
+            if (ins.comp) {
+                const k = ins.comp, lv = 20 * Math.log10(Math.max(Math.abs(l), Math.abs(r)) + 1e-9), over = lv - k.threshold;
+                let gr = 0;                                                    // gain change wanted (dB, <= 0)
+                if (2 * over > k.knee) gr = (1 / k.ratio - 1) * over;
+                else if (2 * over > -k.knee && k.knee > 0) gr = ((1 / k.ratio - 1) * (over + k.knee / 2) ** 2) / (2 * k.knee);
+                k.env = gr < k.env ? k.aA * k.env + (1 - k.aA) * gr : k.aR * k.env + (1 - k.aR) * gr;
+                const g = Math.pow(10, (k.env + k.makeup) / 20);
+                l *= g; r *= g;
+            }
+            if (ins.duck) {
+                const d = ins.duck, now = (blockStart + i) / sr;
+                while (d.ev.length > 1 && d.ev[1].T <= now) d.ev.shift();
+                const e = d.ev[0];
+                if (e && e.T <= now) d.g = e.target + (d.g - e.target) * e.k;
+                l *= d.g; r *= d.g;
+            }
+            // the lane fader sits last (after the compressor and ducking), like a mixer fader
+            if (ins.faderT !== undefined) { ins.fader = ins.faderT + ((ins.fader ?? 1) - ins.faderT) * BUS_K; l *= ins.fader; r *= ins.fader; }
+            TL[i] += l * hg[i];
+            TR[i] += r * hg[i];
+        }
+    }
+
+    // Brick-wall limiter on one playback's output: 3 ms look-ahead, the gain drops ahead of
+    // a peak and recovers over `release`; a final clip guards the ceiling.
+    function makeLimiter(spec) {
+        const la = Math.max(8, Math.round(0.003 * sampleRate));
+        return { c: Math.pow(10, spec.ceiling / 20), la, bL: new Float32Array(la), bR: new Float32Array(la), req: new Float32Array(la).fill(1), w: 0, g: 1,     // req: 1 = "no reduction needed"
+                 aA: Math.exp(-1 / (la / 3)), aR: Math.exp(-1 / (spec.release * sampleRate)), L: new Float32Array(128), R: new Float32Array(128) };
+    }
+    function runLimiter(m, TL, TR, r0, r1) {
+        for (let i = r0; i < r1; i++) {
+            const l = m.L[i], r = m.R[i], pk = Math.max(Math.abs(l), Math.abs(r));
+            m.req[m.w] = pk > m.c ? m.c / pk : 1;
+            let need = 1;
+            for (let k = 0; k < m.la; k++) if (m.req[k] < need) need = m.req[k];
+            m.g = need < m.g ? m.aA * m.g + (1 - m.aA) * need : m.aR * m.g + (1 - m.aR) * need;
+            const ol = m.bL[m.w], or = m.bR[m.w];
+            m.bL[m.w] = l; m.bR[m.w] = r;
+            if (++m.w >= m.la) m.w = 0;
+            TL[i] += Math.max(-m.c, Math.min(m.c, ol * m.g));
+            TR[i] += Math.max(-m.c, Math.min(m.c, or * m.g));
+        }
+    }
+
     const HAS_TRACKER = typeof ActionTracker !== "undefined";
     const PULSE = new Map();
+    const TABLES = new Map();
     const BUS_K = Math.exp(-1 / (0.004 * sampleRate));               // mute/solo bus: setTargetAtTime 4 ms
     const WTracker = HAS_TRACKER ? class extends ActionTracker {
         constructor(engine) {
@@ -255,11 +489,16 @@ function ActionAudioWorkletModule() {
                 case "volume": this._target(h, Math.max(0, Math.min(1, m.value)), now, 0.02); break;
                 case "mute": if (h._channels[m.i]) h._channels[m.i].muted = !!m.value; this._sync(h); break;
                 case "solo": if (h._channels[m.i]) h._channels[m.i].solo = !!m.value; this._sync(h); break;
+                case "fader": if (h._channels[m.i]) h._channels[m.i].fader = Math.max(0, +m.value || 0); this._sync(h); break;
             }
         }
 
         play(m) {
             const E = this.engine, tracker = this;
+            if (m.strLevels) {                          // string levels measured on the main thread
+                const lv = ActionTracker._strLevel || (ActionTracker._strLevel = new Map());
+                for (const k in m.strLevels) lv.set(k, m.strLevels[k]);
+            }
             const song = this._normalize(m.song);
             const opts = m.opts || {};
             const volume = opts.volume ?? 1;
@@ -273,13 +512,27 @@ function ActionAudioWorkletModule() {
                 _posQueue: { push: (q) => E.port.postMessage({ t: "trkRow", hid, order: q.order, row: q.row, pattern: q.pattern, time: q.time, td: q.td }) },
                 onRow: null,
                 g: volume, gT: volume, gK: 0, pend: null, hg: new Float32Array(128),
+                sfL: new Float32Array(128), sfR: new Float32Array(128),     // SoundFont notes (lanes without a mix chain)
                 _nextTime: Math.max(m.at || 0, this.context.currentTime)
             };
             h._channels.forEach((c) => {
                 c.bus = { g: 1, gT: 1, arr: new Float32Array(128) };
                 c.dest = c.bus;
                 c.handle = h;
+                c.idx = h._channels.indexOf(c);
+                c.ins = makeChain(c.cfg, h._nextTime);
+                const ampFx = c.ins && c.ins.fx.find((f) => f.s.kind === "amp");
+                if (ampFx) { c.ampSpec = ampFx.s; c.ampFx = ampFx; }
+                c.duck = ActionTracker._duckSpec(c.cfg.duck);
             });
+            h._duckers = h._channels.filter((c) => c.duck);
+            const lim = ActionTracker._limiterSpec(song.limiter);
+            h._lim = lim ? makeLimiter(lim) : null;
+            if (song.reverb) {                      // the reverb, fed by sends into rL / rR
+                h._rev = makeTrkReverb(song.reverb);
+                h.rL = new Float32Array(128);
+                h.rR = new Float32Array(128);
+            }
             if (song.delay) {                       // the echo, fed by sends into dL / dR
                 h._delay = makeDelay(song.delay);
                 h.dL = new Float32Array(128);
@@ -331,6 +584,10 @@ function ActionAudioWorkletModule() {
             for (const h of this.live) {
                 if (h._delay) { h.dL.fill(0); h.dR.fill(0); }
                 if (h._delay2) { h.dL2.fill(0); h.dR2.fill(0); }
+                if (h._rev) { h.rL.fill(0); h.rR.fill(0); }
+                for (const c of h._channels) if (c.ins) { c.ins.L.fill(0); c.ins.R.fill(0); }
+                h.sfL.fill(0); h.sfR.fill(0);
+                if (h._lim) { h._lim.L.fill(0); h._lim.R.fill(0); }
             }
         }
 
@@ -345,11 +602,16 @@ function ActionAudioWorkletModule() {
             const anySolo = h._channels.some((ch) => ch.solo);
             h._channels.forEach((ch) => {
                 const audible = !ch.muted && (!anySolo || ch.solo);
+                const fader = ch.fader ?? 1;          // the lane fader (setFader, live only); 1 = as written
                 if (ch.sf2) {
                     const shared = h._channels.filter((o) => o.sf2 && o.sf2.ch === ch.sf2.ch);
                     const open = shared.some((o) => !o.muted && (!anySolo || o.solo));
-                    this.engine.midi({ op: "gain", ch: ch.sf2.ch, value: open ? ch.sf2.level ?? 1 : 0 }, this.engine.clockFrame);
-                } else if (ch.bus) ch.bus.gT = audible ? 1 : 0;
+                    this.engine.midi({ op: "gain", ch: ch.sf2.ch, value: open ? (ch.sf2.level ?? 1) * (ch.ins ? 1 : fader) : 0 }, this.engine.clockFrame);
+                }
+                // a lane can play samples AND synth notes: gate its synth bus too (not only when it has no samples)
+                // a lane with a mix chain takes its fader after the chain; a plain lane takes it on its bus
+                if (ch.ins) ch.ins.faderT = fader;
+                if (ch.bus) ch.bus.gT = audible ? (ch.ins ? 1 : fader) : 0;
             });
         }
 
@@ -379,7 +641,7 @@ function ActionAudioWorkletModule() {
             for (const h of this.live) {
                 if (h.isPlaying || h.isPaused) continue;
                 if (this.engine.tvoices.some((v) => v.handle === h)) continue;
-                if ((h._delay || h._delay2) && (h.g > 1e-5 || h.pend)) continue;   // echo still ringing
+                if ((h._delay || h._delay2 || h._rev) && (h.g > 1e-5 || h.pend)) continue;   // echo / reverb still ringing
                 for (const c of this.engine.channels) if (c.sendH === h) c.sendH = null;
                 this.live.delete(h);
             }
@@ -402,12 +664,19 @@ function ActionAudioWorkletModule() {
             const list = this.engine.tvoices;
             for (let k = list.length - 1; k >= 0; k--) {
                 const v = list[k];
-                this.renderVoice(v, TL, TR, r0, r1, blockStart);
+                const lm = v.handle._lim;
+                this.renderVoice(v, lm ? lm.L : TL, lm ? lm.R : TR, r0, r1, blockStart);
                 if (!v.active) { list[k] = list[list.length - 1]; list.pop(); }
             }
             for (const h of this.live) {
-                if (h._delay) runDelay(h._delay, h.dL, h.dR, TL, TR, h.hg, r0, r1);
-                if (h._delay2) runDelay(h._delay2, h.dL2, h.dR2, TL, TR, h.hg, r0, r1);
+                const OL = h._lim ? h._lim.L : TL, OR = h._lim ? h._lim.R : TR;
+                const sL = h.sfL, sR = h.sfR, hg = h.hg;
+                for (let i = r0; i < r1; i++) { OL[i] += sL[i] * hg[i]; OR[i] += sR[i] * hg[i]; }
+                for (const c of h._channels) if (c.ins) runInserts(c.ins, OL, OR, h.hg, r0, r1, blockStart);
+                if (h._delay) runDelay(h._delay, h.dL, h.dR, OL, OR, h.hg, r0, r1);
+                if (h._delay2) runDelay(h._delay2, h.dL2, h.dR2, OL, OR, h.hg, r0, r1);
+                if (h._rev) runTrkReverb(h._rev, h.rL, h.rR, OL, OR, h.hg, r0, r1);
+                if (h._lim) runLimiter(h._lim, TL, TR, r0, r1);
             }
         }
 
@@ -429,31 +698,57 @@ function ActionAudioWorkletModule() {
             return t;
         }
 
+        // Wavetable frames, band-limited for this pitch and cached per frame and harmonic count.
+        tableTables(info, freq) {
+            const nh = ActionTracker._tableHarmonics(freq, sampleRate);
+            return info.frames.map((fr) => {
+                const key = fr.id + ":" + nh;
+                let t = TABLES.get(key);
+                if (!t) { const c = ActionTracker._tableCoefs(fr, nh); t = periodicTable(c.a, c.b); TABLES.set(key, t); }
+                return t;
+            });
+        }
+
+        // Layer envelopes are computed per sample in renderVoice: nothing to schedule.
+        _layerRelease() {}
+
         _createVoice(c, inst, freq, time) {
+            const layers = ActionTracker._layerSources(inst);
             const wave = inst.wave || "sine";
-            const isNoise = wave === "noise";
-            const voices = isNoise ? 1 : Math.max(1, inst.unison?.voices || 1);
+            const isNoise = layers ? layers.every((l) => l.noise) : wave === "noise";
+            const voices = layers ? layers.length : isNoise || wave === "string" || wave === "piano" ? 1 : Math.max(1, inst.unison?.voices || 1);
             const detune = inst.unison?.detune || 0;
-            const peak = (inst.gain ?? 0.5) * (c.cfg.gain ?? 1) / Math.sqrt(voices);
+            const peak = (inst.gain ?? 0.5) * (c.cfg.gain ?? 1) / (layers ? 1 : Math.sqrt(voices));
             time = Math.max(time, this.context.currentTime);
-            const spreadAmt = !isNoise && voices > 1 ? Math.max(0, Math.min(1, inst.unison?.spread || 0)) : 0;
+            const spreadAmt = !layers && !isNoise && voices > 1 ? Math.max(0, Math.min(1, inst.unison?.spread || 0)) : 0;
             const srcs = [];
-            for (let i = 0; i < voices; i++) {
+            // Layered: each source carries its own wave (lo: 0 sine, 1-3 tables, 4 noise,
+            // 5 pulse table), pitch ratio and level.
+            if (layers) for (const L of layers) {
+                const mul = Math.pow(2, L.cents / 1200), x = ((L.pan + 1) / 2) * (Math.PI / 2);
+                const lo = L.noise ? 4 : L.wave === "pulse" ? 5 : L.wave === "table" ? 7 : OSC[L.wave === "saw" ? "sawtooth" : L.wave] ?? 0;
+                srcs.push({ det: mul, det0: mul, ph: 0, pl: Math.cos(x), pr: Math.sin(x), lo, lvl: L.level, env: L.env, npos: Math.random() * (this.engine.noise.length - 1),
+                            tbls: lo === 7 ? this.tableTables(L.tinfo, freq * mul) : null, morph: lo === 7 ? L.tinfo.morph : null,
+                            tbl: lo === 5 ? this.pulseTable(L.duty, freq * mul) : null, duty: L.duty, ntab: L.noise ? this._noiseTable(L.color) : null });
+            }
+            if (!layers) for (let i = 0; i < voices; i++) {
                 const cents = voices > 1 ? (i / (voices - 1) - 0.5) * 2 * detune : 0;
                 const sp = spreadAmt > 0 ? spreadAmt * ((i / (voices - 1)) * 2 - 1) : 0;
                 const x = ((sp + 1) / 2) * (Math.PI / 2);
-                srcs.push({ det: Math.pow(2, cents / 1200), ph: 0, pl: Math.cos(x), pr: Math.sin(x) });
+                srcs.push({ det: Math.pow(2, cents / 1200), det0: Math.pow(2, cents / 1200), pos: voices > 1 ? (i / (voices - 1) - 0.5) * 2 : 0, ph: 0, pl: Math.cos(x), pr: Math.sin(x) });
             }
-            let osc = 0, table = null;
+            let osc = 0, table = null, tinfo = null;
             if (isNoise) osc = 4;
             else if (wave === "pulse") { osc = 5; table = this.pulseTable(inst.duty ?? 0.5, freq); }
+            else if (wave === "table") { osc = 7; tinfo = ActionTracker._tableInfo(inst); }
+            else if (wave === "string" || wave === "piano" || wave === "sample") osc = 6;          // plucked string: a precomputed note, played back
             else osc = OSC[wave === "saw" ? "sawtooth" : wave] ?? 0;
 
             let fl = null, fr = null, filterEnv = null, base = 0;
             const ftype = inst.filter?.type || "lowpass";
             const fQ = inst.filter?.Q ?? inst.filterEnv?.Q ?? 1;
-            if (inst.filter || inst.filterEnv) {
-                base = inst.filter?.frequency ?? 1000;
+            if (inst.filter || inst.filterEnv || inst.filterLfo || inst.filterMorph) {
+                base = ActionTracker._velCutoff(inst, c, inst.filter?.frequency ?? 1000);
                 fl = { fb0: 1, fb1: 0, fb2: 0, fa1: 0, fa2: 0, fx1: 0, fx2: 0, fy1: 0, fy2: 0 };
                 biquad(fl, ftype, base, fQ, 0);
                 fr = { ...fl };
@@ -470,15 +765,28 @@ function ActionAudioWorkletModule() {
             const v = {
                 active: true, owner: c, handle: c.handle,
                 startF: Math.ceil(time * sampleRate - 1e-6), stopF: -1,
-                osc, table, srcs, stereo: spreadAmt > 0, npos: 0,
-                drive: inst.drive ? { curve: this._driveCurve(inst.drive), L: makeOS(), R: makeOS() } : null,
-                fl, fr, ftype, fQ, cutCur: base,
+                osc, table, tbls: tinfo ? this.tableTables(tinfo, freq) : null, morph: tinfo ? tinfo.morph : null, srcs, stereo: layers ? layers.some((l) => l.pan) : spreadAmt > 0, npos: 0, layers: !!layers,
+                drive: inst.drive ? { curve: this._driveCurve(inst.drive, inst.driveType), L: makeOS(), R: makeOS() } : null,
+                pdrive: inst.postDrive ? { curve: this._driveCurve(inst.postDrive, inst.postDriveType || "hard"), L: makeOS(), R: makeOS() } : null,
+                band: inst.bandDrive ? (() => {
+                    const bd = inst.bandDrive, [f1, f2] = bd.split || [200, 2000];
+                    const mk = () => { const lo = {}, hi = {}; biquad(lo, "lowpass", f1, -3.01, 0); biquad(hi, "lowpass", f2, -3.01, 0); return { lo, hi, mOS: makeOS(), hOS: makeOS() }; };
+                    return { low: bd.low ?? 1, midC: bd.mid ? this._driveCurve(bd.mid, bd.type || "soft") : null, highC: bd.high ? this._driveCurve(bd.high, bd.type || "soft") : null, st: [mk(), mk()] };
+                })() : null,
+                crush: inst.crush ? { hold: Math.max(1, sampleRate / (inst.crush.rate || sampleRate)), lv: Math.pow(2, Math.max(1, inst.crush.bits ?? 16) - 1), mix: inst.crush.mix ?? 1, c: 1e9, a: 0, b: 0 } : null,
+                dWob: inst.driveLfo ? (inst.postDrive ? 2 : inst.drive ? 1 : 0) : 0, dR: { T: time, dt: 0, from: 1, to: 1 },
+                ntab: isNoise && !layers ? this._noiseTable(inst.color) : null,
+                cutBase: base, filterLfo: ActionTracker._lfoSpec(inst.filterLfo), lfoSt: { ph: 0 },
+                formant: null, fmtSt: { ph: 0 },
+                pwm: (() => { const p = ActionTracker._pwmSpec(inst); return p ? { ...p, duty: inst.duty ?? 0.5, t0: time } : null; })(),
+                fl, fr, ftype, fQ, cutCur: base, ovl: inst.filterMorph ? null : ActionTracker._overloadSpec(inst.filter),
                 fR: { T: time, dt: 0, from: freq, to: freq },
                 gR: { T: time, dt: 0, from: 0, to: 0 },
                 cR: fl ? { T: time, dt: 0, from: base, to: base } : null,
                 pan: c.pan,
                 send: c.handle && c.handle._delay ? this._sendFor(c, inst) : 0,
                 send2: c.handle && c.handle._delay2 ? this._sendFor(c, inst, 2) : 0,
+                rsend: c.handle && c.handle._rev ? this._sendFor(c, inst, "rev") : 0,
                 // fields the shared tracker logic reads and writes
                 filter: !!fl, filterEnv, inst, isNoise, peak,
                 attack: a, decay: d, sustain: s, release: r,
@@ -493,6 +801,34 @@ function ActionAudioWorkletModule() {
                 envDone: false,
                 stopped: false
             };
+            // FM: a sine modulator per carrier (src.mph), depth ramp fmR in Hz.
+            v.fm = !isNoise ? ActionTracker._fmSpec(inst.fm) : null;
+            if (v.fm) {
+                const dev0 = ActionTracker._fmDepth(v.fm, freq, 0, -1);
+                v.fmR = { T: time, dt: 0, from: dev0, to: dev0 };
+                for (const s of srcs) s.mph = 0;
+            }
+            // Formant: three band-passes per side, coefficients follow fmR ramps.
+            const formant = ActionTracker._formantSpec(inst.formant);
+            if (formant) {
+                const f0 = ActionTracker._formantFreqs(formant, 0);
+                v.formant = formant;
+                v.fmtB = formant.from.map(([, bw, lvl], i) => {
+                    const L = { fb0: 1, fb1: 0, fb2: 0, fa1: 0, fa2: 0, fx1: 0, fx2: 0, fy1: 0, fy2: 0 };
+                    biquad(L, "bandpass", f0[i], f0[i] / bw, 0);
+                    return { L, R: { ...L }, bw, g: lvl * ActionTracker.FORMANT_GAIN * formant.mix, cur: f0[i], r: { T: time, dt: 0, from: f0[i], to: f0[i] } };
+                });
+                v.fmtDry = 1 - formant.mix;
+            }
+            if (osc === 6 && wave === "sample") {
+                const sm = ActionTracker._sampleSpec(inst), d = sm.data;
+                v.ks = { data: d, made: d.length, len: d.length, fill() {}, loop: sm.loop };
+                v.ksF0 = sm.rootHz * sampleRate / sm.sr; v.kpos = sm.start * sm.sr;
+            } else if (osc === 6) {
+                const spec = ActionTracker._stringSpec(inst);
+                v.ks = ActionTracker._stringGen(freq, sampleRate, spec, ActionTracker._strokeUp(spec, c), c.vol ?? 1, ActionTracker._stringTake(spec, c), false, !!c.pedal, !!c.softPedal);
+                v.ksF0 = freq; v.kpos = 0;
+            }
             this.engine.tvoices.push(v);
             return v;
         }
@@ -511,9 +847,52 @@ function ActionAudioWorkletModule() {
         }
 
         _rampFreq(v, from, to, time, dt) { v.fR = { T: time, dt, from, to }; }
-        _rampGain(v, from, to, time, dt) { v.gR = { T: time, dt, from, to }; }
+        _rampGain(v, from, to, time, dt, knee) {
+            v.gR = knee ? { T: time, dt, from, to, kT: knee.T, kv: knee.v, k2T: knee.T2, k2v: knee.v2 } : { T: time, dt, from, to };
+        }
         _setPan(v, pan) { v.pan = pan; }
         _rampCutoff(v, from, to, time, dt) { v.cR = { T: time, dt, from, to }; }
+        _rampFm(v, from, to, modFreq, time, dt) { v.fmR = { T: time, dt, from, to }; }
+        _rampDrive(v, from, to, time, dt) { v.dR = { T: time, dt, from, to }; }
+        _rampDetune(v, from, to, time, dt, drift) {
+            v.srcs.forEach((s, j) => {
+                if (s.det0 === undefined || (s.pos === undefined && !drift)) return;
+                const d = drift ? ActionTracker._driftCents(drift, v.start, j, time + dt - v.start) : 0;
+                s.det = s.det0 * Math.pow(2, ((s.pos || 0) * to + d) / 1200);
+            });
+        }
+        _setFilterMorph(v, u, time, dt) { if (v.fl) { v.mw = ActionTracker._morphW(u); if (!v.fl2) this._morphInit(v); } }
+        _morphInit(v) {
+            const mk = (type) => { const f = { fb0: 1, fb1: 0, fb2: 0, fa1: 0, fa2: 0, fx1: 0, fx2: 0, fy1: 0, fy2: 0 }; biquad(f, type, v.cutCur > 0 ? v.cutCur : v.cutBase, v.fQ, 0); return f; };
+            v.fl2 = mk("bandpass"); v.fr2 = mk("bandpass"); v.fl3 = mk("highpass"); v.fr3 = mk("highpass"); v.ftype = "lowpass"; v.cutCur = -1;
+        }
+        _rampQ(v, from, to, time, dt) { if (!v.fl) return; v.fQ = to; v.cutCur = -1; }     // the coefficients follow at the next block
+        // Send automation: multipliers the channel's voices read per block.
+        _autoSends(c, A) {
+            if (A.send !== undefined) c.autoSend = Math.max(0, A.send);
+            if (A.reverb !== undefined) c.autoRev = Math.max(0, A.reverb);
+        }
+
+        // Duck: setTargetAtTime-style events, like the node engine's duck GainNode.
+        _duckRamp(t, floor, d, time) {
+            const ev = t.ins.duck.ev.filter((e) => e.T < time);
+            const k = (tau) => Math.exp(-1 / (tau * sampleRate));
+            ev.push({ T: time, target: floor, k: k(d.attack / 3) }, { T: time + d.attack + d.hold, target: 1, k: k(d.release / 3) });
+            t.ins.duck.ev = ev;
+        }
+        _rampFormant(v, from, to, time, dt) { v.fmtB.forEach((b, i) => { b.r = { T: time, dt, from: from[i], to: to[i] }; }); }
+
+        // Coloured noise tables (same length as the engine's white one), built once.
+        _noiseTable(color) {
+            if (color !== "pink" && color !== "brown" && color !== "nes" && color !== "nes-short") return null;
+            this._noiseTabs = this._noiseTabs || {};
+            if (!this._noiseTabs[color]) {
+                const t = new Float32Array(this.engine.noise.length);
+                for (let i = 0; i < t.length; i++) t[i] = Math.random() * 2 - 1;
+                this._noiseTabs[color] = ActionTracker._colorNoise(t, color);
+            }
+            return this._noiseTabs[color];
+        }
 
         renderVoice(v, TL, TR, r0, r1, blockStart) {
             const E = this.engine, sr = sampleRate, nyq = sr / 2;
@@ -521,48 +900,132 @@ function ActionAudioWorkletModule() {
             if (start >= r1) return;
             const srcs = v.srcs, ns = srcs.length, stereo = v.stereo;
             const hg = v.handle.hg, bg = v.owner.bus.arr;
-            const send = v.send, dL = v.handle.dL, dR = v.handle.dR;
+            const own = v.owner, send = v.send * (own.autoSend ?? 1), dL = v.handle.dL, dR = v.handle.dR;
             const send2 = v.send2, dL2 = v.handle.dL2, dR2 = v.handle.dR2;
+            const rsend = v.rsend * (own.autoRev ?? 1), rL = v.handle.rL, rR = v.handle.rR, ins = v.owner.ins;
             // StereoPannerNode: equal-power for a mono input; a stereo input folds one side in.
             const p = Math.max(-1, Math.min(1, v.pan));
             const x = !stereo ? ((p + 1) / 2) * (Math.PI / 2) : p <= 0 ? ((p + 1) * Math.PI) / 2 : (p * Math.PI) / 2;
             const pmL = Math.cos(x), pmR = Math.sin(x);
             // AudioBufferSourceNode.playbackRate is k-rate: one value per render quantum.
             const nRate = v.osc === 4 ? Math.max(0.05, rampAt(v.fR, blockStart / sr) / 440) : 0;
-            const noise = E.noise, NN = noise.length;
+            const noise = v.ntab || E.noise, NN = noise.length;
+            const pw = v.pwm, pwT = pw ? Math.sin(TWO_PI * pw.rate * (blockStart / sr - pw.t0)) : 0;
             const fl = v.fl, fr = v.fr, cr = v.cR;
             const cutMoving = fl && cr && cr.dt > 0 && cr.from !== cr.to;
-            const drive = v.drive;
+            const drive = v.drive, pdrive = v.pdrive, dW = v.dWob;
             const waves = v.osc >= 1 && v.osc <= 3 ? WAVES[v.osc] : null;
             for (let i = start; i < r1; i++) {
                 const g = blockStart + i;
                 if (v.stopF >= 0 && g >= v.stopF) { v.active = false; return; }
                 const t = g / sr;
                 let a = 0, b = 0;
-                if (v.osc === 4) {
+                if (v.layers) {
+                    // Layered voice: every source its own wave and level.
+                    const f = rampAt(v.fR, t);
+                    const fm = v.fm, dev = fm ? rampAt(v.fmR, t) : 0;
+                    for (let q = 0; q < ns; q++) {
+                        const src = srcs[q], fs = f * src.det;
+                        let y;
+                        if (src.lo === 4) {
+                            const nt = src.ntab || noise, k = src.npos | 0;
+                            y = nt[k] + (nt[k + 1 < NN ? k + 1 : 0] - nt[k]) * (src.npos - k);
+                            src.npos += Math.max(0.05, fs / 440);
+                            if (src.npos >= NN) src.npos -= NN;
+                        } else {
+                            const ph = src.ph;
+                            if (pw && src.lo === 5) y = pwmY(ph, fs, src.duty + pw.depth * Math.sin(TWO_PI * pw.rate * (t - pw.t0)));
+                            else if (src.lo === 7) y = tableY(src.tbls, ph, src.morph ? ActionTracker._morphPos(src.morph, t - v.start) : 0);
+                            else if (src.lo === 0) y = Math.sin(TWO_PI * ph);
+                            else {
+                                let tb = src.tbl;
+                                if (!tb) { const af = Math.abs(fs); tb = WAVES[src.lo][PICK[Math.max(1, af > 0 ? Math.min(MAX_PARTIALS, Math.floor(nyq / af)) : MAX_PARTIALS)]]; }
+                                const z = ph * TABLE_SIZE, i0 = z | 0, j = i0 & TABLE_MASK;
+                                y = tb[j] + (tb[j + 1] - tb[j]) * (z - i0);
+                            }
+                            let inc = fs;
+                            if (fm) {
+                                inc += dev * src.det * Math.cos(TWO_PI * src.mph);   // DX7-style: cosine FM = sine phase modulation
+                                src.mph += (fs * fm.ratio) / sr;
+                                src.mph -= Math.floor(src.mph);
+                            }
+                            let np = ph + inc / sr;
+                            np -= Math.floor(np);
+                            src.ph = np;
+                        }
+                        y *= src.env ? src.lvl * ActionTracker._layerEnvAt(src.env, t - v.start, v.releasing && t >= v.releaseAt ? t - v.releaseAt : -1) : src.lvl;
+                        if (stereo) { a += y * src.pl; b += y * src.pr; } else a += y;
+                    }
+                } else if (v.osc === 4) {
                     const k = v.npos | 0;
                     a = noise[k] + (noise[k + 1 < NN ? k + 1 : 0] - noise[k]) * (v.npos - k);
                     v.npos += nRate;
                     if (v.npos >= NN) v.npos -= NN;
+                } else if (v.osc === 6) {
+                    const s = v.ks, k = v.kpos | 0;                     // a string: made as it's played
+                    if (k + 2 > s.made && s.made < s.len) s.fill(k + 2);
+                    const d = s.data;
+                    a = k + 1 < s.made ? d[k] + (d[k + 1] - d[k]) * (v.kpos - k) : 0;
+                    v.kpos += rampAt(v.fR, t) / v.ksF0;
+                    if (s.loop && v.kpos >= s.len - 1) v.kpos -= s.len - 1;
                 } else {
                     const f = rampAt(v.fR, t);
+                    const fm = v.fm, dev = fm ? rampAt(v.fmR, t) : 0;
                     for (let q = 0; q < ns; q++) {
                         const src = srcs[q], fs = f * src.det, ph = src.ph;
                         let y;
-                        if (v.osc === 0) y = Math.sin(TWO_PI * ph);
+                        if (pw && v.osc === 5) y = pwmY(ph, fs, pw.duty + pw.depth * Math.sin(TWO_PI * pw.rate * (t - pw.t0)));
+                        else if (v.osc === 7) y = tableY(v.tbls, ph, v.morph ? ActionTracker._morphPos(v.morph, t - v.start) : 0);
+                        else if (v.osc === 0) y = Math.sin(TWO_PI * ph);
                         else {
                             let tb = v.table;
                             if (!tb) { const af = Math.abs(fs); tb = waves[PICK[Math.max(1, af > 0 ? Math.min(MAX_PARTIALS, Math.floor(nyq / af)) : MAX_PARTIALS)]]; }
                             const z = ph * TABLE_SIZE, i0 = z | 0, j = i0 & TABLE_MASK;
                             y = tb[j] + (tb[j + 1] - tb[j]) * (z - i0);
                         }
-                        let np = ph + fs / sr;
+                        let inc = fs;
+                        if (fm) {
+                            inc += dev * src.det * Math.cos(TWO_PI * src.mph);   // DX7-style: cosine FM = sine phase modulation
+                            src.mph += (fs * fm.ratio) / sr;
+                            src.mph -= Math.floor(src.mph);
+                        }
+                        let np = ph + inc / sr;
                         np -= Math.floor(np);
                         src.ph = np;
                         if (stereo) { a += y * src.pl; b += y * src.pr; } else a += y;
                     }
                 }
-                if (drive) { a = shapeOS(drive.L, a, drive.curve); if (stereo) b = shapeOS(drive.R, b, drive.curve); }
+                const dg = dW ? rampAt(v.dR, t) : 1, dc = dg !== 1 ? 1 / Math.pow(dg, 0.25) : 1;
+                if (drive) {
+                    if (dW === 1) { a *= dg; b *= dg; }
+                    a = shapeOS(drive.L, a, drive.curve); if (stereo) b = shapeOS(drive.R, b, drive.curve);
+                    if (dW === 1) { a *= dc; b *= dc; }
+                }
+                if (v.fmtB) {
+                    let fa = a * v.fmtDry, fb = b * v.fmtDry;
+                    for (const q of v.fmtB) {
+                        const r = q.r;
+                        if (i === start || (r.dt > 0 && r.from !== r.to && (g & 7) === 0)) {
+                            const fc = rampAt(r, t);
+                            if (fc !== q.cur) {
+                                q.cur = fc;
+                                biquadCoef(q.L, "bandpass", fc, fc / q.bw, 0);
+                                q.R.fb0 = q.L.fb0; q.R.fb1 = q.L.fb1; q.R.fb2 = q.L.fb2; q.R.fa1 = q.L.fa1; q.R.fa2 = q.L.fa2;
+                            }
+                        }
+                        const L = q.L;
+                        let y = L.fb0 * a + L.fb1 * L.fx1 + L.fb2 * L.fx2 - L.fa1 * L.fy1 - L.fa2 * L.fy2;
+                        L.fx2 = L.fx1; L.fx1 = a; L.fy2 = L.fy1; L.fy1 = y;
+                        fa += y * q.g;
+                        if (stereo) {
+                            const R = q.R;
+                            y = R.fb0 * b + R.fb1 * R.fx1 + R.fb2 * R.fx2 - R.fa1 * R.fy1 - R.fa2 * R.fy2;
+                            R.fx2 = R.fx1; R.fx1 = b; R.fy2 = R.fy1; R.fy1 = y;
+                            fb += y * q.g;
+                        }
+                    }
+                    a = fa; b = fb;
+                }
                 if (fl) {
                     if (cr && (i === start || (cutMoving && (g & 7) === 0))) {
                         const fc = rampAt(cr, t);
@@ -570,14 +1033,44 @@ function ActionAudioWorkletModule() {
                             v.cutCur = fc;
                             biquadCoef(fl, v.ftype, fc, v.fQ, 0);
                             fr.fb0 = fl.fb0; fr.fb1 = fl.fb1; fr.fb2 = fl.fb2; fr.fa1 = fl.fa1; fr.fa2 = fl.fa2;
+                            if (v.fl2) { biquadCoef(v.fl2, "bandpass", fc, v.fQ, 0); biquadCoef(v.fr2, "bandpass", fc, v.fQ, 0); biquadCoef(v.fl3, "highpass", fc, v.fQ, 0); biquadCoef(v.fr3, "highpass", fc, v.fQ, 0); }
                         }
                     }
+                    const a0 = a, b0 = b;
+                    const ov = v.ovl;
+                    if (ov) {                                       // overload: driven in, the output (and the resonance feedback) soft-clipped
+                        a *= ov.g;
+                        let y = ov.h * ActionTracker._softClip((fl.fb0 * a + fl.fb1 * fl.fx1 + fl.fb2 * fl.fx2 - fl.fa1 * fl.fy1 - fl.fa2 * fl.fy2) / ov.h);
+                        fl.fx2 = fl.fx1; fl.fx1 = a; fl.fy2 = fl.fy1; fl.fy1 = y; a = y * ov.comp;
+                        if (stereo) {
+                            b *= ov.g;
+                            y = ov.h * ActionTracker._softClip((fr.fb0 * b + fr.fb1 * fr.fx1 + fr.fb2 * fr.fx2 - fr.fa1 * fr.fy1 - fr.fa2 * fr.fy2) / ov.h);
+                            fr.fx2 = fr.fx1; fr.fx1 = b; fr.fy2 = fr.fy1; fr.fy1 = y; b = y * ov.comp;
+                        }
+                    } else {
                     let y = fl.fb0 * a + fl.fb1 * fl.fx1 + fl.fb2 * fl.fx2 - fl.fa1 * fl.fy1 - fl.fa2 * fl.fy2;
                     fl.fx2 = fl.fx1; fl.fx1 = a; fl.fy2 = fl.fy1; fl.fy1 = y; a = y;
                     if (stereo) {
                         y = fr.fb0 * b + fr.fb1 * fr.fx1 + fr.fb2 * fr.fx2 - fr.fa1 * fr.fy1 - fr.fa2 * fr.fy2;
                         fr.fx2 = fr.fx1; fr.fx1 = b; fr.fy2 = fr.fy1; fr.fy1 = y; b = y;
                     }
+                    }
+                    if (v.fl2) {                                    // filterMorph: lowpass / bandpass / highpass crossfaded
+                        const w = v.mw;
+                        a = a * w[0] + bqStep(v.fl2, a0) * w[1] + bqStep(v.fl3, a0) * w[2];
+                        if (stereo) b = b * w[0] + bqStep(v.fr2, b0) * w[1] + bqStep(v.fr3, b0) * w[2];
+                    }
+                }
+                if (pdrive) {                                       // postDrive: after the filter
+                    if (dW === 2) { a *= dg; b *= dg; }
+                    a = shapeOS(pdrive.L, a, pdrive.curve); if (stereo) b = shapeOS(pdrive.R, b, pdrive.curve);
+                    if (dW === 2) { a *= dc; b *= dc; }
+                }
+                if (v.band) { a = bandStep(v.band, 0, a); if (stereo) b = bandStep(v.band, 1, b); }
+                if (v.crush) {                                      // crush: sample-and-hold (rate) + bit depth
+                    const K = v.crush;
+                    if (++K.c >= K.hold) { K.c -= K.hold; if (K.c >= K.hold) K.c = 0; K.a = Math.round(a * K.lv) / K.lv; K.b = Math.round(b * K.lv) / K.lv; }
+                    a += (K.a - a) * K.mix; b += (K.b - b) * K.mix;
                 }
                 const pre = rampAt(v.gR, t) * bg[i];                 // mute/solo applies to the send too
                 a *= pre; b *= pre;
@@ -585,9 +1078,10 @@ function ActionAudioWorkletModule() {
                 if (!stereo) { oL = a * pmL; oR = a * pmR; }
                 else if (p <= 0) { oL = a + b * pmL; oR = b * pmR; }
                 else { oL = a * pmL; oR = b + a * pmR; }
-                TL[i] += oL * hg[i]; TR[i] += oR * hg[i];
+                if (ins) { ins.L[i] += oL; ins.R[i] += oR; } else { TL[i] += oL * hg[i]; TR[i] += oR * hg[i]; }
                 if (send) { dL[i] += oL * send; dR[i] += oR * send; }
                 if (send2) { dL2[i] += oL * send2; dR2[i] += oR * send2; }
+                if (rsend) { rL[i] += oL * rsend; rR[i] += oR * rsend; }
             }
         }
 
@@ -622,11 +1116,12 @@ function ActionAudioWorkletModule() {
                 set(ch, "gain", level);
                 c.sf2 = { ch, level, prog: inst.sf2, bank: inst.bank ?? 0 };
                 const ec = E.channels[ch], h = c.handle;      // echo send (one per MIDI channel)
-                if (h && (h._delay || h._delay2)) {
+                if (h && (h._delay || h._delay2 || h._rev)) {
                     const amount = h._delay ? this._sendFor(c, inst) : 0;
                     const amount2 = h._delay2 ? this._sendFor(c, inst, 2) : 0;
-                    if (ec.sendH !== h) { ec.sendH = h; ec.sendAmt = amount; ec.send2Amt = amount2; }
-                    else { ec.sendAmt = Math.max(ec.sendAmt, amount); ec.send2Amt = Math.max(ec.send2Amt || 0, amount2); }
+                    const amountR = h._rev ? this._sendFor(c, inst, "rev") : 0;
+                    if (ec.sendH !== h) { ec.sendH = h; ec.sendAmt = amount; ec.send2Amt = amount2; ec.revAmt = amountR; }
+                    else { ec.sendAmt = Math.max(ec.sendAmt, amount); ec.send2Amt = Math.max(ec.send2Amt || 0, amount2); ec.revAmt = Math.max(ec.revAmt || 0, amountR); }
                 } else if (ec.sendH === h) ec.sendH = null;
             });
         }
@@ -647,8 +1142,33 @@ function ActionAudioWorkletModule() {
             const f = this.frameOf(time ?? this.context.currentTime);
             this._sf2Program(c, inst, f);
             this._bend(c.sf2.ch, 8192, f);
-            notes.forEach((m) => E.startSample(c.sf2.ch, m, vel, f, c.noteOffset || 0));
+            const x = { lane: c, fx: this._sfFx(inst) }, plan = c.strumPlan;
+            notes.forEach((m) => {
+                const p = plan && plan.get(m);
+                E.startSample(c.sf2.ch, m, p ? Math.max(1, Math.round(vel * p.g)) : vel, f + (p ? Math.round(p.d * sampleRate) : 0), c.noteOffset || 0, x);
+            });
         }
+
+        // An instrument's own filter / filterEnv / drive / adsr, applied to each SoundFont note
+        // (on top of the soundfont's own envelope and filter). null when it sets none of them.
+        _sfFx(inst) {
+            const cache = this._sfFxCache || (this._sfFxCache = new WeakMap());
+            if (cache.has(inst)) return cache.get(inst);
+            let fx = null;
+            if (inst.filter || inst.filterEnv || inst.drive || inst.adsr) {
+                fx = {
+                    filter: inst.filter || inst.filterEnv ? { type: inst.filter?.type || "lowpass", f: inst.filter?.frequency ?? 1000, Q: inst.filter?.Q ?? inst.filterEnv?.Q ?? 1 } : null,
+                    fenv: inst.filterEnv ? ActionTracker._sfEnv(inst.filterEnv.adsr || [0.01, 0.1, 0.5, 0.1], inst.filterEnv.amount ?? 2000) : null,
+                    curve: inst.drive ? this._driveCurve(inst.drive, inst.driveType) : null,
+                    amp: inst.adsr ? ActionTracker._sfEnv(inst.adsr, 1) : null
+                };
+            }
+            cache.set(inst, fx);
+            return fx;
+        }
+
+        // The amp's output level (_ampAuto): the insert eases towards it, sample by sample.
+        _ampSet(c, g) { if (c.ampFx) c.ampFx.gT = g; }
 
         _sf2SetProgram(ch, program, bank, frame) {
             this.engine.midi({ op: "bank", ch, value: bank }, frame);
@@ -878,7 +1398,7 @@ function ActionAudioWorkletModule() {
         }
 
         // A SoundFont note: zone lookup, envelope and filter as ActionSynthesizerNote.
-        startSample(ch, key, vel, frame, offset = 0) {
+        startSample(ch, key, vel, frame, offset = 0, from = null) {
             if (!this.sf) return;
             const c = this.channels[ch];
             const banks = this.sf.banks;
@@ -915,6 +1435,13 @@ function ActionAudioWorkletModule() {
             const x = ((Math.max(-1, Math.min(1, pan)) + 1) / 2) * (Math.PI / 2);
             v.panL = Math.cos(x); v.panR = Math.sin(x);
             v.gain = v.gainTarget = 1; v.fading = false; v.fadeMul = 1;
+            v.lane = from ? from.lane : null;
+            const fx = v.fx = from ? from.fx : null;
+            if (fx) {
+                if (fx.filter) { v.xf = { fb0: 1, fb1: 0, fb2: 0, fa1: 0, fa2: 0, fx1: 0, fx2: 0, fy1: 0, fy2: 0 }; biquad(v.xf, fx.filter.type, fx.filter.f, fx.filter.Q, 0); }
+                else v.xf = null;
+                v.xos = fx.curve ? makeOS() : null;
+            }
         }
 
         // Render one SoundFont voice into L/R (and the reverb send) for frames [i, n).
@@ -925,6 +1452,13 @@ function ActionAudioWorkletModule() {
             const exR = v.exprR;
             const sh = c.sendH && c.sendH._delay && c.sendAmt > 0 ? c.sendH : null, sAmt = c.sendAmt;
             const sh2 = c.sendH && c.sendH._delay2 && c.send2Amt > 0 ? c.sendH : null, sAmt2 = c.send2Amt;
+            const shR = c.sendH && c.sendH._rev && c.revAmt > 0 ? c.sendH : null, rAmt = c.revAmt;
+            // Played by a tracker lane: through that lane's mix chain (inserts, EQ, compressor,
+            // duck) when it has one, else with the song's volume into its limiter.
+            const lane = v.lane, lh = lane && this.sfBus && this.trk && this.trk.live.has(lane.handle) ? lane.handle : null;
+            const chain = lh && lane.ins ? lane.ins : null;
+            if (lh) { if (chain) { L = chain.L; R = chain.R; } else { L = lh.sfL; R = lh.sfR; } }
+            const fx = v.fx, sr = sampleRate;
             for (; i < n; i++) {
                 const g = blockStart + i, t = g - v.startFrame;
                 let level;
@@ -943,14 +1477,26 @@ function ActionAudioWorkletModule() {
                 const fr = v.pos - idx;
                 const s = smp[idx] + (smp[idx + 1] - smp[idx]) * fr;
                 v.pos += v.inc * v.bendMul;
-                const y = v.fb0 * s + v.fb1 * v.fx1 + v.fb2 * v.fx2 - v.fa1 * v.fy1 - v.fa2 * v.fy2;
+                let y = v.fb0 * s + v.fb1 * v.fx1 + v.fb2 * v.fx2 - v.fa1 * v.fy1 - v.fa2 * v.fy2;
                 v.fx2 = v.fx1; v.fx1 = s; v.fy2 = v.fy1; v.fy1 = y;
+                if (fx) {
+                    const ts = t / sr, rel = v.relAt >= 0 && g >= v.relAt ? (g - v.relAt) / sr : -1;
+                    const xf = v.xf;
+                    if (xf) {
+                        if (fx.fenv && (t & 7) === 0) biquadCoef(xf, fx.filter.type, Math.max(20, fx.filter.f + ActionTracker._sfEnvAt(fx.fenv, ts, rel)), fx.filter.Q, 0);
+                        const z = xf.fb0 * y + xf.fb1 * xf.fx1 + xf.fb2 * xf.fx2 - xf.fa1 * xf.fy1 - xf.fa2 * xf.fy2;
+                        xf.fx2 = xf.fx1; xf.fx1 = y; xf.fy2 = xf.fy1; xf.fy1 = z; y = z;
+                    }
+                    if (v.xos) y = shapeOS(v.xos, y * SF_SCALE, fx.curve) * 0.5 / SF_SCALE;   // back near the sample's own level
+                    if (fx.amp) y *= ActionTracker._sfEnvAt(fx.amp, ts, rel);
+                }
                 const out = y * level * (exR ? rampAt(exR, g / sampleRate) : v.expr) * (g0 + gd * i) * SF_SCALE;
                 const oL = out * v.panL, oR = out * v.panR;
                 L[i] += oL; R[i] += oR;
-                rin[i] += (oL + oR) * 0.5;
+                if (!chain) rin[i] += (oL + oR) * 0.5;          // the soundfont's own room (not on mixed lanes)
                 if (sh) { sh.dL[i] += oL * sAmt; sh.dR[i] += oR * sAmt; }
                 if (sh2) { sh2.dL2[i] += oL * sAmt2; sh2.dR2[i] += oR * sAmt2; }
+                if (shR) { shR.rL[i] += oL * rAmt; shR.rR[i] += oR * rAmt; }
             }
         }
 

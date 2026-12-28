@@ -346,6 +346,8 @@ class ActionAudioManager {
             case "tracker": {
                 const song = options.song || options;
                 this.sounds.set(name, { type: "tracker", song });
+                // Plucked strings: measure each string sound's level now, not on first play.
+                if (typeof ActionTracker !== "undefined") ActionTracker.warmStrings(song);
                 // Songs with { sf2: ... } instruments need the soundfont: start
                 // loading it now (or right after the first user gesture).
                 if (ActionAudioManager.songUsesSoundFont(song)) this.initializeMIDI();
@@ -1272,10 +1274,51 @@ class ActionAudioManager {
      * options: startOrder, startRow, volume (1), sampleRate (the live one),
      *          mute / solo (arrays of booleans by channel), onProgress(0..1)
      */
+    /**
+     * Resampling: every instrument with `resample: { inst, note, rows, channel }` is rendered once
+     * (the source instrument holding `note` for `rows` rows at the song's tempo, through `channel`
+     * options such as ott) and becomes a `wave: "sample"` instrument rooted at that note. Its own
+     * other fields (filter, filterLfo, drive, adsr, gain...) then process the recording: chop it,
+     * pitch it, wobble it again. `inst` may be another instrument's name in the song. Cached.
+     * Call before playing (the DAW and render() do).
+     */
+    async prepareResamples(song) {
+        const ins = song && song.instruments;
+        if (!ins) return;
+        this._resampleCache = this._resampleCache || new Map();
+        for (const [name, inst] of Object.entries(ins)) {
+            const rs = inst && inst.resample;
+            if (!rs || inst.sample) continue;
+            const src = typeof rs.inst === "string" ? ins[rs.inst] : rs.inst;
+            if (!src) { console.warn("[AudioManager] resample: no source instrument for " + name); continue; }
+            const bpm = rs.bpm || song.bpm || 125, rpb = song.rowsPerBeat || 4, rows = rs.rows || 16, note = rs.note || "C-4";
+            const key = JSON.stringify([src, note, rows, bpm, rpb, rs.channel || null]);
+            let rec = this._resampleCache.get(key);
+            if (!rec) {
+                const pat = Array.from({ length: rows + 4 }, () => [null]);
+                pat[0][0] = { note, inst: "src", len: rows, vol: 1 };
+                const mini = { name: "resample", bpm, speed: song.speed || 6, rowsPerBeat: rpb, loop: false,
+                               instruments: { src }, channels: [{ inst: "src", gain: 1, pan: 0, ...(rs.channel || {}) }],
+                               patterns: { p: pat }, order: ["p"] };
+                const buf = await this.render(mini);
+                const L = buf.getChannelData(0), R = buf.numberOfChannels > 1 ? buf.getChannelData(1) : L;
+                const n = Math.min(L.length, Math.ceil((rows + 1) * 60 / bpm / rpb * buf.sampleRate));
+                const data = new Float32Array(n);
+                let pk = 0;
+                for (let i = 0; i < n; i++) { data[i] = (L[i] + R[i]) * 0.5; pk = Math.max(pk, Math.abs(data[i])); }
+                if (pk > 0) for (let i = 0; i < n; i++) data[i] *= 0.9 / pk;          // normalised: gain sets the level
+                rec = { data, sr: buf.sampleRate };
+                this._resampleCache.set(key, rec);
+            }
+            Object.assign(inst, { wave: "sample", sample: rec.data, sampleRate: rec.sr, root: inst.root ?? note });
+        }
+    }
+
     async render(source, options = {}) {
         const def = typeof source === "string" ? this.sounds.get(source) : null;
         const song = def ? def.song : source;
         if (!song || !song.patterns) throw new Error("[AudioManager] render(): not a tracker song: " + source);
+        await this.prepareResamples(song);
         const sampleRate = options.sampleRate || (this.context && this.context.sampleRate) || 48000;
         const needsSf = ActionAudioManager.songUsesSoundFont(song);
         if (needsSf) {
@@ -1320,9 +1363,12 @@ class ActionAudioManager {
         }
         const handle = tracker.play(song, { ...playOpts, lookahead: length + 1 });
         ActionAudioManager._applyMuteSolo(handle, options);
-        const ticks = length * 200;                      // generous: 512 ticks per 25 ms pump
-        await new Promise((r) => setTimeout(r, Math.max(100, (ticks / 512) * 30)));
+        // Schedule the whole song now (the clock stands still until rendering starts), then
+        // finish the plucked strings it left streaming.
         clearInterval(handle._timer);
+        let guard = 0;
+        while (handle.isPlaying && guard++ < 100000) handle._pump();
+        tracker._stringFlush();
         const buffer = await ctx.startRendering();
         if (options.onProgress) options.onProgress(1);
         return buffer;
@@ -1331,6 +1377,7 @@ class ActionAudioManager {
     static _applyMuteSolo(handle, options) {
         (options.mute || []).forEach((m, i) => { if (m) handle.setMute(i, true); });
         (options.solo || []).forEach((s, i) => { if (s) handle.setSolo(i, true); });
+        if (handle.setFader) (options.fader || []).forEach((g, i) => { if (g !== undefined && g !== null) handle.setFader(i, g); });
     }
 
     /** 16-bit PCM WAV (stereo, or mono for a 1-channel buffer) from an AudioBuffer. */

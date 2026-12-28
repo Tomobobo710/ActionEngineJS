@@ -121,9 +121,9 @@ class ActionSoundFont {
    * @param {number} velocity - Note velocity (0-127)
    * @param {number} channel - MIDI channel (0-15)
    */
-  noteOn(midiNumber, velocity = 127, channel, when, offset = 0) {
+  noteOn(midiNumber, velocity = 127, channel, when, offset = 0, fx = null) {
     if (!this.synth) return;
-    this.synth.noteOn(channel !== undefined ? channel : this._channel, midiNumber, velocity, when, offset);
+    this.synth.noteOn(channel !== undefined ? channel : this._channel, midiNumber, velocity, when, offset, fx);
   }
 
   /**
@@ -360,7 +360,8 @@ class ActionSynthesizer {
    * @param {number} [when] - AudioContext time to start at (default: now). Lets a
    *   sequencer schedule soundfont notes on the audio clock like oscillators.
    */
-  noteOn(channel, key, velocity, when, offset = 0) {
+  // fx (optional, from ActionTracker): the instrument's own filter / filterEnv / drive / adsr.
+  noteOn(channel, key, velocity, when, offset = 0, fx = null) {
     const bankIndex = this.channelBank[channel];
     let bank = this.bankSet[bankIndex] || this.bankSet[0];
 
@@ -399,6 +400,10 @@ class ActionSynthesizer {
     instrumentKey.reverb = this.reverb[channel] || (this.reverb[channel] = new ActionReverb(this.ctx, { mix: 0.315 }));
     instrumentKey.percussionOneShot = this.percussionPart[channel];
     instrumentKey.ringTime = this.percussionRing[channel];
+    instrumentKey.fx = fx;
+    // On a tracker lane with a mix chain the song's own reverb takes over from the GM room.
+    instrumentKey.noReverb = !!(this._routes && this._routes[channel] && this._routes[channel].chain);
+    instrumentKey.rawScale = this.gainMaster.gain.value;
 
     // Play the note
     const note = new ActionSynthesizerNote(this.ctx, this.channelGain[channel], instrumentKey);
@@ -589,7 +594,7 @@ class ActionSynthesizerNote {
 
     // Connect nodes
     this.bufferSource.connect(this.filter);
-    this.filter.connect(this.panner);
+    this.filter.connect(this.shapeNodes(now) || this.panner);
     this.panner.connect(this.expressionGainNode);
     this.expressionGainNode.connect(this.outputGainNode);
 
@@ -602,8 +607,43 @@ class ActionSynthesizerNote {
     if (this.ringStopTime !== undefined) this.bufferSource.stop(this.ringStopTime);
   }
 
+  // The instrument's own shaping (ActionTracker._sfFx): filter (+ filterEnv), drive, adsr,
+  // between the soundfont's filter and the panner. Returns the first node, or null.
+  shapeNodes(now) {
+    const fx = this.instrument.fx;
+    if (!fx) return null;
+    const ctx = this.ctx, nodes = [];
+    if (fx.filter) {
+      const f = ctx.createBiquadFilter();
+      f.type = fx.filter.type; f.Q.value = fx.filter.Q;
+      const base = fx.filter.f, e = fx.fenv;
+      f.frequency.setValueAtTime(e ? base : base, now);
+      if (e) {
+        f.frequency.linearRampToValueAtTime(base + e.scale, now + e.a);
+        f.frequency.linearRampToValueAtTime(base + e.scale * e.s, now + e.a + e.d);
+      }
+      this.xFilter = f; nodes.push(f);
+    }
+    if (fx.curve) {
+      const k = this.instrument.rawScale || 1 / 65535;   // drive curves expect -1..1; samples are raw 16-bit
+      const pre = ctx.createGain(), sh = ctx.createWaveShaper(), post = ctx.createGain();
+      pre.gain.value = k; sh.curve = fx.curve; sh.oversample = "2x"; post.gain.value = 0.5 / k;   // back near the sample's own level
+      nodes.push(pre, sh, post);
+    }
+    if (fx.amp) {
+      const g = ctx.createGain(), e = fx.amp;
+      g.gain.setValueAtTime(0, now);
+      g.gain.linearRampToValueAtTime(1, now + e.a);
+      g.gain.linearRampToValueAtTime(e.s, now + e.a + e.d);
+      this.xAmp = g; nodes.push(g);
+    }
+    for (let i = 0; i + 1 < nodes.length; i++) nodes[i].connect(nodes[i + 1]);
+    nodes[nodes.length - 1].connect(this.panner);
+    return nodes[0];
+  }
+
   connect() {
-    if (this.instrument.reverb) {
+    if (this.instrument.reverb && !this.instrument.noReverb) {
       this.instrument.reverb.connect(this.outputGainNode).connect(this.destination);
     } else {
       this.outputGainNode.connect(this.destination);
@@ -661,6 +701,17 @@ class ActionSynthesizerNote {
       outputGain.setValueAtTime(this.levelAt(now), now);
     }
     outputGain.linearRampToValueAtTime(0, now + releaseTime);
+    const fx = instrument.fx;
+    if (fx && this.xAmp) {                            // the instrument's adsr release
+      const g = this.xAmp.gain;
+      g.cancelScheduledValues(now); g.setValueAtTime(ActionTracker._sfEnvAt(fx.amp, now - this.startTime, -1), now);
+      g.linearRampToValueAtTime(0, now + fx.amp.r);
+    }
+    if (fx && fx.fenv && this.xFilter) {             // the filter envelope's release
+      const f = this.xFilter.frequency, base = fx.filter.f;
+      f.cancelScheduledValues(now); f.setValueAtTime(base + ActionTracker._sfEnvAt(fx.fenv, now - this.startTime, -1), now);
+      f.linearRampToValueAtTime(base, now + fx.fenv.r);
+    }
 
     if (instrument.sampleModes === 1 || instrument.sampleModes === 3) {
       this.bufferSource.stop(now + releaseTime);
