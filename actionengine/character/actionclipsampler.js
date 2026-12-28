@@ -57,7 +57,17 @@ class ActionClipSampler {
             // this is what gets subtracted to recover a delta — see the note in `sample`. It has to come
             // from the .glb rather than from the skeleton, because the two hierarchies need not agree.
             const bind = node.translation || [0, 0, 0];
-            this.tracks.push({ bone, path, times, values, stride, bind });
+            // A skeleton whose bones are TURNED at rest: a glTF rotation is absolute, a pose counts from the rest pose.
+            // This takes the rest off again (null: there is nothing to take off).
+            // The node's OWN turn, from the file: what an armature above the first bone is turned by is not the clip's to replace.
+            const rest = skeleton.turned ? ActionSkeleton._turn(node.rotation) : null;
+            // (that armature also turns the way the first bone is moved)
+            let above = null;
+            if (skeleton.turned && skeleton.bones[bone].parent < 0) {
+                const a = skeleton.restQ[bone] || { x: 0, y: 0, z: 0, w: 1 }, b = rest || { x: 0, y: 0, z: 0, w: 1 };
+                above = ActionPose._qmul(a.x, a.y, a.z, a.w, -b.x, -b.y, -b.z, b.w, {});
+            }
+            this.tracks.push({ bone, path, times, values, stride, bind, rest, above, turned: skeleton.turned });
             const last = times[times.length - 1];
             if (last > this.duration) this.duration = last;
         }
@@ -109,7 +119,11 @@ class ActionClipSampler {
                 // silently mangled anything that was not a single-axis pose. An authored crouch was the
                 // first clip to prove it: it came into the game as a standing figure with scattered
                 // limbs, because every hip and knee carried a genuine 3-axis quaternion.
-                const q = ActionClipSampler._slerp(v, a, c, f);
+                let q = ActionClipSampler._slerp(v, a, c, f);
+                if (track.rest) {
+                    const r = track.rest;
+                    q = ActionPose._qmul(-r.x, -r.y, -r.z, r.w, q.x, q.y, q.z, q.w, ActionClipSampler._qr);
+                }
                 if (w >= 1) {
                     pose.setQuat(b, q.x, q.y, q.z, q.w);
                 } else {
@@ -138,7 +152,14 @@ class ActionClipSampler {
                 const dx = ActionClipSampler._lerp(v[a], v[c], f) - track.bind[0];
                 const dy = ActionClipSampler._lerp(v[a + 1], v[c + 1], f) - track.bind[1];
                 const dz = ActionClipSampler._lerp(v[a + 2], v[c + 2], f) - track.bind[2];
-                if (replace) {
+                if (track.turned) {
+                    // (glTF moves a bone in its parent's axes. For skeletons without turned bones this stays `offset`, the bone's
+                    // own axes, as it always was: the same unless a clip both turns and moves a bone)
+                    if (replace) pose.shiftX[b] = pose.shiftY[b] = pose.shiftZ[b] = 0;
+                    const u = track.above, d = u ? ActionPose._qrot(u.x, u.y, u.z, u.w, dx, dy, dz, ActionClipSampler._d) : null;
+                    if (d) pose.shift(b, d.x * w, d.y * w, d.z * w);
+                    else pose.shift(b, dx * w, dy * w, dz * w);
+                } else if (replace) {
                     pose.offsetX[b] = dx * w;
                     pose.offsetY[b] = dy * w;
                     pose.offsetZ[b] = dz * w;
@@ -257,5 +278,8 @@ class ActionClipSampler {
     static _qw = { x: 0, y: 0, z: 0, w: 1 };
     static _e = { pitch: 0, yaw: 0, roll: 0 };
 }
+
+ActionClipSampler._qr = { x: 0, y: 0, z: 0, w: 1 };
+ActionClipSampler._d = { x: 0, y: 0, z: 0 };
 
 if (typeof module !== "undefined" && module.exports) module.exports = ActionClipSampler;

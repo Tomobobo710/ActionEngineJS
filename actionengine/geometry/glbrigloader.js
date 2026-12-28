@@ -158,16 +158,22 @@ class GLBRigLoader {
         const parentOf = {};
         gltf.nodes.forEach((n, i) => (n.children || []).forEach((c) => (parentOf[c] = i)));
 
+        // (nodes that are turned, as most Blender armatures have, turn and move all that hangs on them)
         const world = (nodeIndex) => {
-            let i = nodeIndex, x = 0, y = 0, z = 0;
+            let i = nodeIndex, x = 0, y = 0, z = 0, q = null;
             while (i !== undefined) {
-                const t = gltf.nodes[i].translation || [0, 0, 0];
+                const t = gltf.nodes[i].translation || [0, 0, 0], r = ActionSkeleton._turn(gltf.nodes[i].rotation);
+                if (r) {
+                    const v = ActionPose._qrot(r.x, r.y, r.z, r.w, x, y, z, {});
+                    x = v.x; y = v.y; z = v.z;
+                    q = q ? ActionPose._qmul(r.x, r.y, r.z, r.w, q.x, q.y, q.z, q.w, {}) : { ...r };
+                }
                 x += t[0];
                 y += t[1];
                 z += t[2];
                 i = parentOf[i];
             }
-            return { x, y, z };
+            return { x, y, z, rotation: q };
         };
 
         const isJoint = new Set(joints);
@@ -180,7 +186,8 @@ class GLBRigLoader {
                 parent: p !== undefined && isJoint.has(p) ? gltf.nodes[p].name : null,
                 x: w.x,
                 y: w.y,
-                z: w.z
+                z: w.z,
+                rotation: w.rotation // how it is turned at rest, or null
             };
         });
     }
