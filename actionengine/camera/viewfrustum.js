@@ -71,7 +71,7 @@ class ViewFrustum {
     // Update the frustum using camera parameters
     updateFromCamera(camera) {
         const projMatrix = Matrix4.create();
-        Matrix4.perspective(projMatrix, camera.fov, Game.WIDTH / Game.HEIGHT, 0.1, camera.far || 10000.0);
+        ActionCamera.projection(camera, Game.WIDTH / Game.HEIGHT, projMatrix);
 
         const viewMatrix = Matrix4.create();
         Matrix4.lookAt(viewMatrix, camera.position.toArray(), camera.target.toArray(), camera.up.toArray());
