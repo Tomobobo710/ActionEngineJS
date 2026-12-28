@@ -98,6 +98,17 @@ class ActionSoundFont {
   }
 
   /**
+   * A second player on the same samples, with channels and an output of its own (synth.gainMaster): nothing is loaded or read again.
+   */
+  fork() {
+    const player = new ActionSoundFont(this.ctx);
+    player.synth = new ActionSynthesizer(this.synth.input, this.ctx);
+    player.synth.init("GM", this.synth);
+    player.synth.start();
+    return player;
+  }
+
+  /**
    * Wait for a reference to be defined
    * @param {Function} refGetter - Function that returns the reference to wait for
    */
@@ -208,14 +219,20 @@ class ActionSynthesizer {
     this.reverb = new Array(16).fill(null);
   }
 
-  init(mode = "GM") {
+  init(mode = "GM", like = null) {
     this.gainMaster.disconnect();
 
     // Parse SF2 file
-    this.parser = new ActionParser(this.input, {
-      sampleRate: this.ctx.sampleRate
-    });
-    this.bankSet = this.createAllInstruments();
+    if (like) {
+      this.parser = like.parser;          // (read already: see fork)
+      this.bankSet = like.bankSet;
+      this.programSet = like.programSet;
+    } else {
+      this.parser = new ActionParser(this.input, {
+        sampleRate: this.ctx.sampleRate
+      });
+      this.bankSet = this.createAllInstruments();
+    }
 
     // Reset all channels
     for (let i = 0; i < 16; i++) {

@@ -37,6 +37,14 @@ class ActionAudioManager {
         this.soundInstances = new Map(); // Track individual sound instances
         this.soundVolumes = new Map(); // Individual sound volumes
         this.repeatTimeouts = new Map(); // Track repeat timeouts for cleanup
+        // Sounds that are somewhere (see play)
+        this.spatial = { ...ActionAudioManager.SPATIAL };
+        this._ear = null;               // where listen() last said we are
+        this._spots = [];               // the sounds playing at a place
+        this._buses = new Map();
+        this._loops = new Map();        // see loop()
+        this.timeRate = 1;              // see slowMotion()
+        this.room = null;               // see setRoom()
         this.midiChannels = new Array(16).fill(null).map(() => ({
             volume: 127,
             pan: 64,
@@ -354,6 +362,24 @@ class ActionAudioManager {
                 break;
             }
 
+            // Recorded sound, or sound a game worked out itself: { buffer: AudioBuffer } or { samples: Float32Array | [left, right], sampleRate },
+            // with `volume`, `rate` and `loop` (no gap; until it is stopped) if wanted. play() takes `rate` and `loop` too.
+            // `variations`: a list of such, all the same sound a little different: each time another one, never the same twice running.
+            case "buffer": {
+                const make = (o) => {
+                    if (o instanceof AudioBuffer) return o;
+                    if (o instanceof Float32Array) o = { samples: o };
+                    if (o.buffer instanceof AudioBuffer) return o.buffer;
+                    const channels = Array.isArray(o.samples) ? o.samples : [o.samples];
+                    const made = new AudioBuffer({ length: channels[0].length, numberOfChannels: channels.length, sampleRate: o.sampleRate || options.sampleRate || 44100 });
+                    channels.forEach((data, i) => made.copyToChannel(data, i));
+                    return made;
+                };
+                const buffers = options.variations ? options.variations.map(make) : null, buffer = buffers ? buffers[0] : make(options);
+                this.sounds.set(name, { type: "buffer", buffer, buffers, volume: options.volume ?? 1, rate: options.rate || 1, loop: !!options.loop });
+                break;
+            }
+
             case "sonicpi":
                 const parsed = this.parseSonicPi(options.script, options.samples);
 
@@ -399,6 +425,8 @@ class ActionAudioManager {
                 });
                 break;
         }
+        // `vary`, for any of them: how much the pitch differs from one time to the next. 0.06 is plenty; play() takes it too
+        if (options && options.vary !== undefined) this.sounds.get(name).vary = options.vary;
     }
 
     initializeAudioContext() {
@@ -426,6 +454,10 @@ class ActionAudioManager {
             catch (e) { this.context = new Ctx(); }
             this.masterGain = this.context.createGain();
             this.masterGain.connect(this.context.destination);
+            this.mix = this.context.createGain();
+            this.mix.connect(this.masterGain);
+            this.bus("sounds");
+            this.bus("music");
             this.setVolume(0.6);   // default master level
             this._startEngine();
             this.createSampleBuffers();
@@ -447,7 +479,7 @@ class ActionAudioManager {
             this._resolveReady("nodes");
             return;
         }
-        const host = new ActionAudioWorkletHost(this.context, this.masterGain);
+        const host = new ActionAudioWorkletHost(this.context, this.bus("sounds").input);
         this.worklet = host;
         host.onFailure = () => {                       // processor crashed mid-run
             if (this.worklet === host) this.worklet = null;
@@ -719,12 +751,359 @@ class ActionAudioManager {
         return this.soundVolumes.get(name) || 1.0;
     }
 
+    // ================================================================ the mixing desk
+    //
+    // Songs go through the bus "music", everything else through "sounds", and both come together in audio.mix, which goes to
+    // audio.masterGain. A limiter of your own over all of it: audio.mix.disconnect(); audio.mix.connect(mine).connect(audio.masterGain).
+    //
+    //   audio.bus("music").volume = 0.6;                      a slider in the options menu
+    //   audio.play("hello", { bus: "voices" });               a bus of your own: it is there when you first name it
+    //
+    //   audio.duck(0.3, 1.2);                                 the music down to 0.3 for 1.2 s: a big hit, somebody talking
+    //   audio.hush(0.35);                                     everything gone for a breath, and back at once: right before the blow
+    //   audio.slowMotion(0.3);                                time runs at 0.3: it all sinks. 1: back to normal
+    //   audio.setRoom({ decay: 3, damp: 3500 });              what the walls give back. null: out in the open
+
+    /** A bus: { input: an AudioNode, volume }. Made the first time it is asked for (after unlock()). */
+    bus(name) {
+        let b = this._buses.get(name);
+        if (b) return b;
+        if (!this.context) throw new Error("[AudioManager] bus(): unlock() first");
+        const c = this.context, input = c.createGain(), dip = c.createGain(), fader = c.createGain();
+        input.connect(dip).connect(fader).connect(this.mix);
+        b = { name, input, tone: null, until: 0, to: 1,
+            get volume() { return this._volume; },
+            set volume(v) { this._volume = v; fader.gain.setTargetAtTime(v, c.currentTime, 0.02); },
+            _volume: 1, _dip: dip, _fader: fader };
+        this._buses.set(name, b);
+        if (this.timeRate !== 1) this._sink(b);
+        return b;
+    }
+
+    /**
+     * Get a bus out of the way for a while.
+     * @param {number} [to=0.3]          how loud it stays
+     * @param {number} [seconds=0.8]     for how long, before it comes back
+     * @param {Object} [o]   bus ("music", or a list), attack, release: how fast it goes and comes back, in seconds
+     * A weaker one during a stronger one changes nothing.
+     */
+    duck(to = 0.3, seconds = 0.8, { bus = "music", attack = 0.03, release = 0.35 } = {}) {
+        if (!this.context) return;
+        const now = this.context.currentTime;
+        for (const name of [].concat(bus)) {
+            const b = this.bus(name), g = b._dip.gain;
+            if (now < b.until && b.to < to && b.until >= now + seconds) continue;
+            b.to = to;
+            b.until = now + seconds;
+            g.cancelScheduledValues(now);
+            g.setTargetAtTime(to, now, attack);
+            g.setTargetAtTime(1, now + seconds, release);
+        }
+    }
+
+    /** The breath before the blow: every bus drops away, then all of it is back at once. */
+    hush(seconds = 0.3, { to = 0.04, bus = [...this._buses.keys()] } = {}) {
+        this.duck(to, seconds, { bus, attack: 0.025, release: 0.004 });
+    }
+
+    /** Time runs at this rate: new sounds are pitched down, what is placed or looping sinks, and every bus is muffled. */
+    slowMotion(rate = 1) {
+        if (rate === this.timeRate) return;
+        this.timeRate = rate;
+        if (!this.context) return;
+        for (const b of this._buses.values()) this._sink(b);
+        for (const spot of this._spots) this._bendSpot(spot, spot.cents || 0);
+    }
+
+    // (the filter is only there from the first slow motion on: until then a bus changes nothing at all)
+    _sink(b) {
+        const c = this.context, slow = this.timeRate < 0.95;
+        if (!b.tone) {
+            if (!slow) return;
+            b.tone = c.createBiquadFilter();
+            b.tone.type = "lowpass";
+            b.tone.frequency.value = 20000;
+            b.input.disconnect();
+            b.input.connect(b.tone).connect(b._dip);
+        }
+        const [low, more] = b.name === "music" ? [700, 3000] : [1400, 5000];
+        b.tone.frequency.setTargetAtTime(slow ? low + more * this.timeRate : 20000, c.currentTime, 0.05);
+    }
+
+    /**
+     * The room we are in, for placed sounds and those played with `echo`. The reverb is the tracker's (song.reverb): the same
+     * settings, and `send`: how much of each sound goes into it (0.25). Change it any time; what rings on rings out.
+     */
+    setRoom(room) {
+        if (!this.context) return;
+        const input = this._roomInput(), old = this._reverb, now = this.context.currentTime;
+        if (old) {
+            old.out.gain.setTargetAtTime(0, now, 0.25);
+            try { input.disconnect(old.input); } catch (e) { /* gone already */ }
+            setTimeout(() => old.disconnect(), 2000);
+        }
+        this._reverb = null;
+        this.room = room ? { send: 0.25, ...room } : null;
+        if (!room) return;
+        const out = this.context.createGain(), spec = ActionTracker._normalizeReverb(this.room);
+        out.connect(this.bus("sounds").input);
+        this._reverb = ActionTracker.prototype._makeNodeReverb.call({ context: this.context }, { reverb: spec }, out);
+        this._reverb.out = out;
+        input.connect(this._reverb.input);
+    }
+
+    _roomInput() { return this._roomIn || (this._roomIn = this.context.createGain()); }
+
+    /**
+     * Something that goes on for as long as you say so: call it every frame. It fades in, follows what you give it, and fades
+     * out by itself when you stop calling. For an engine, a beam, footsteps on gravel. The sound is a "buffer".
+     *
+     *     if (car.moving) audio.loop("engine", { key: car.id, position: car, rate: 0.8 + car.speed * 0.02, volume: 0.7 });
+     *
+     * @param {string} name
+     * @param {Object} [o]   as for play, and key: which one it is, if there are several of a name; fade (0.25 s)
+     */
+    loop(name, o = {}) {
+        if (!this.enabled || !this.context) return;
+        const key = o.key === undefined ? name : o.key, sound = this.sounds.get(name), { volume = 1, rate = 1, fade = 0.25 } = o;
+        if (!sound) return;
+        if (sound.type !== "buffer") throw new Error("[AudioManager] loop(): '" + name + "' is not a buffer");
+        let L = this._loops.get(key);
+        if (!L || L.name !== name || !this._spots.includes(L.spot)) {
+            if (L) L.control.stop(L.fade);
+            const options = { ...o, loop: true, volume: 1, max: Infinity };
+            L = { name, options, control: this._playAt(name, sound, options, 0) };
+            L.spot = this._spots[this._spots.length - 1];
+            this._loops.set(key, L);
+        }
+        L.fade = fade;
+        L.seen = performance.now();
+        L.options.position = o.position;
+        const t = this.context.currentTime, source = L.spot.control && L.spot.control.oscillator;
+        L.spot.fader.gain.setTargetAtTime(volume, t, 0.05);
+        if (source) source.playbackRate.setTargetAtTime(sound.rate * rate, t, 0.04);
+        if (!this._loopTimer) this._loopTimer = setInterval(() => {
+            const now = performance.now();
+            for (const [k, l] of this._loops) if (now - l.seen > 150) { l.control.stop(l.fade); this._loops.delete(k); }
+            if (!this._loops.size) { clearInterval(this._loopTimer); this._loopTimer = null; }
+        }, 50);
+    }
+
+    // a sound as it is this time: which of its variations, and its pitch
+    _shaped(sound, options) {
+        const vary = options.vary ?? sound.vary ?? 0, placed = !!options._spot;        // (that is bent while it plays: _bendSpot)
+        const k = (1 + (Math.random() - 0.5) * vary) * (placed ? 1 : 1 + (this.timeRate - 1) * 0.5);
+        if (sound.buffers && sound.buffers.length > 1) {
+            let i = Math.floor(Math.random() * sound.buffers.length);
+            if (i === sound._last) i = (i + 1) % sound.buffers.length;
+            sound._last = i;
+            sound = { ...sound, buffer: sound.buffers[i] };
+        }
+        if (k === 1 || sound.type === "tracker" || sound.type === "sonicpi") return sound;
+        const s = { ...sound };
+        if (s.type === "buffer") { s.rate *= k; s._times = k; }
+        for (const f of ["frequency", "carrierFreq", "modulatorFreq", "startFreq", "endFreq"]) if (s[f]) s[f] *= k;
+        if (s.frequencies) s.frequencies = s.frequencies.map((f) => f * k);
+        if (s.type === "noise" && s.filterOptions) s.filterOptions = { ...s.filterOptions, frequency: s.filterOptions.frequency * k };
+        return s;
+    }
+
+    // ================================================================ sounds that are somewhere
+    //
+    //   audio.listen(camera);                                       once a frame: from where, and facing where, we hear
+    //   audio.play("explosion", { position: [4, 0, -9] });          quieter and duller from further off, and from its side
+    //   const hum = audio.play("engine", { position: car, loop: true });     something with a .position is followed; so is a Vector3 that is
+    //   hum.stop(); hum.setVolume(0.5);                                      changed in place, or a function giving a point
+    //
+    // Every kind of sound can be placed. Several of one name play at once (`max`, 8: then the oldest goes), unlike without a position.
+    // How distance sounds is `audio.spatial`; anything in it can also be given to one play():
+    //   range     metres at which it is half as loud. Set it by how loud the thing is: a footstep 3, a cannon 40
+    //   rolloff   how steeply it goes from there
+    //   reach     metres at which it is gone altogether (0: never quite)
+    //   width     how far to the side it can go, 0 .. 1
+    //   near      closer than this many metres, it comes back to the middle instead of jumping from ear to ear
+    //   muffle    how much of the treble distance takes, 0 .. 1
+    //   doppler   the pitch of things rushing past, 0 off .. 1 real .. more
+    //   echo      how much of it the room gives back (see setRoom); left out: the room's own, and more from further off
+    //   model     your own instead of all that: ({ distance, side, position, ear, options }) => ({ volume, pan, lowpass }).   side: -1 left .. 1 right
+    //
+    // play(name, { output }) sends any sound into an AudioNode of your own (an echo, a radio voice) instead of straight out; also with a position.
+    static SPATIAL = { range: 10, rolloff: 1.35, reach: 0, width: 0.82, near: 2.2, muffle: 1, doppler: 0, model: null };
+
+    /**
+     * Where we hear from. Call it once a frame: placed sounds move with it.
+     * @param {ActionCamera|Object} from - a camera, or { position, target } or { position, right }. Points as Vector3 or [x, y, z].
+     */
+    listen(from) {
+        const point = ActionAudioManager._point, p = point(from.position), now = this.context ? this.context.currentTime : 0;
+        let right;
+        if (from.right) right = point(from.right);
+        else {
+            const t = point(from.target), u = from.up ? point(from.up) : [0, 1, 0], f = [t[0] - p[0], t[1] - p[1], t[2] - p[2]];
+            right = [f[1] * u[2] - f[2] * u[1], f[2] * u[0] - f[0] * u[2], f[0] * u[1] - f[1] * u[0]];
+        }
+        const length = Math.hypot(...right) || 1;
+        const ear = { position: p, right: right.map((v) => v / length), velocity: [0, 0, 0], time: now };
+        if (this._ear) ear.velocity = ActionAudioManager._velocity(this._ear.position, p, now - this._ear.time) || this._ear.velocity;
+        this._ear = ear;
+        for (const spot of this._spots) this._placeSpot(spot);
+    }
+
+    /** How something at `position` sounds from `ear` ({ position, right }): { volume, pan, lowpass, distance }. */
+    static hear(ear, position, o = ActionAudioManager.SPATIAL) {
+        const d = [0, 1, 2].map((i) => position[i] - ear.position[i]), distance = Math.hypot(...d);
+        const across = d[0] * ear.right[0] + d[1] * ear.right[1] + d[2] * ear.right[2];
+        if (o.model) return { volume: 1, pan: 0, lowpass: 20000, distance, ...o.model({ distance, side: across / Math.max(distance, 1e-6), position, ear, options: o }) };
+        let volume = 1 / (1 + Math.pow(distance / o.range, o.rolloff));
+        if (o.reach) volume *= Math.max(0, 1 - Math.pow(distance / o.reach, 4));
+        const dull = Math.max(900, Math.min(20000, 21000 / (1 + distance / (o.range * 3.2))));
+        return { volume, pan: Math.max(-1, Math.min(1, across / Math.max(distance, o.near))) * o.width, lowpass: 20000 * Math.pow(dull / 20000, o.muffle), distance };
+    }
+
+    _playAt(name, sound, options, level = 1) {
+        const same = this._spots.filter((spot) => spot.name === name);
+        if (same.length >= (options.max || 8)) this._stopSpot(same[0]);
+
+        const c = this.context, filter = c.createBiquadFilter(), gain = c.createGain(), panner = c.createStereoPanner(), fader = c.createGain();
+        filter.type = "lowpass";
+        if (options.position == null) filter.frequency.value = c.sampleRate / 2;
+        fader.gain.value = level;
+        filter.connect(gain).connect(panner).connect(fader).connect(options.output || this.bus("sounds").input);
+        const send = c.createGain();
+        send.gain.value = 0;
+        fader.connect(send).connect(this._roomInput());
+        const how = { ...this.spatial };
+        for (const key in how) if (options[key] !== undefined) how[key] = options[key];
+        const spot = { name, sound, options, how, filter, gain, panner, fader, send, position: null, velocity: [0, 0, 0], time: 0, control: null, timer: null, stopped: false };
+        this._spots.push(spot);
+        this._placeSpot(spot, true);
+
+        const repeatInfo = { count: options.repeat || 1, current: 0, onEnd: options.onEnd || null, spot };
+        const inner = { ...options, output: filter, position: undefined, when: 0, bus: undefined, _spot: true };
+        if (sound.type === "tracker") inner.onEnd = (e) => { this._spotEnds(spot); if (options.onEnd) options.onEnd(e); };
+        const start = () => {
+            if (spot.stopped) return;
+            this.playInstance(name, sound, inner, repeatInfo);
+            this._placeSpot(spot, true);
+        };
+        const wait = (options.when || 0) - c.currentTime;
+        if (wait > 0) spot.timer = setTimeout(start, wait * 1000); else start();
+        return {
+            stop: (fade = 0.05) => this._stopSpot(spot, fade),
+            setVolume: (v) => fader.gain.setTargetAtTime(v, c.currentTime, 0.02),      // on top of the volume it was played with
+            isPlaying: () => this._spots.includes(spot)
+        };
+    }
+
+    _placeSpot(spot, now = false) {
+        const nowhere = spot.options.position === undefined || spot.options.position === null;
+        if (nowhere || !this._ear) {    // it is nowhere, or nobody is listening from anywhere: as it is
+            const echo = spot.options.echo ?? (nowhere ? 0 : this.room ? this.room.send : 0);
+            spot.send.gain.setTargetAtTime(this.room ? echo : 0, this.context.currentTime, 0.03);
+            this._bendSpot(spot, 0);
+            return;
+        }
+        const at = ActionAudioManager._point(spot.options.position), t = this.context.currentTime, how = spot.how;
+        const heard = ActionAudioManager.hear(this._ear, at, how);
+        const set = (param, value) => (now ? param.setValueAtTime(value, t) : param.setTargetAtTime(value, t, 0.03));
+        set(spot.gain.gain, heard.volume);
+        set(spot.panner.pan, Math.max(-1, Math.min(1, heard.pan)));
+        set(spot.filter.frequency, Math.min(heard.lowpass, this.context.sampleRate / 2));
+        // (the further off, the more of what we hear is the room)
+        set(spot.send.gain, !this.room ? 0 : spot.options.echo ?? this.room.send * (0.6 + Math.min(1.4, heard.distance / how.range * 0.5)));
+
+        if (spot.position) spot.velocity = ActionAudioManager._velocity(spot.position, at, t - spot.time) || spot.velocity;
+        spot.position = at;
+        spot.time = t;
+        if (!how.doppler) { this._bendSpot(spot, 0); return; }
+        const ear = this._ear, d = Math.max(heard.distance, 1e-3);
+        const closing = [0, 1, 2].reduce((sum, i) => sum + (spot.velocity[i] - ear.velocity[i]) * (ear.position[i] - at[i]) / d, 0);
+        const cents = 1200 * Math.log2(Math.max(0.5, Math.min(2, 343 / Math.max(343 - closing * how.doppler, 1))));
+        this._bendSpot(spot, cents);
+    }
+
+    // the pitch of something that is playing: what rushing past does to it, and slow motion
+    _bendSpot(spot, cents) {
+        spot.cents = cents;
+        if (!spot.control || !spot.control.nodes) return;
+        const all = cents + 1200 * Math.log2(1 + (this.timeRate - 1) * 0.7);
+        if (!all && !spot.bent) return;
+        spot.bent = true;
+        for (const node of spot.control.nodes) {
+            if (!node.detune || !node.start) continue;
+            if (node._ownDetune === undefined) node._ownDetune = node.detune.value;
+            node.detune.setTargetAtTime(node._ownDetune + all, this.context.currentTime, 0.03);
+        }
+    }
+
+    // It has played out. What it is played through stays until the last of it has been heard.
+    _spotEnds(spot) {
+        const { sound, options } = spot;
+        let length = sound.duration || 0;
+        if (sound.type === "sonicpi") for (const e of sound.parsedSequence) length = Math.max(length, (e.time || 0) + (e.attack || 0.01) + (e.release || 1) + 2);
+        const left = Math.max(0, length - (sound.type === "tracker" ? 0 : this._countedDuration(sound, options))) + 0.5;
+        spot.timer = setTimeout(() => this._dropSpot(spot), left * 1000);
+    }
+
+    _stopSpot(spot, fade = 0.05) {
+        if (spot.stopped) return;
+        spot.stopped = true;
+        clearTimeout(spot.timer);
+        this._spots = this._spots.filter((s) => s !== spot);
+        spot.fader.gain.cancelScheduledValues(this.context.currentTime);
+        spot.fader.gain.setTargetAtTime(0, this.context.currentTime, fade / 3);
+        setTimeout(() => {
+            if (spot.control) {
+                this.stopSoundInstance(spot.control);
+                const instances = this.soundInstances.get(spot.name) || [], i = instances.indexOf(spot.control);
+                if (i > -1) instances.splice(i, 1);
+            }
+            setTimeout(() => this._dropSpot(spot), 100);
+        }, fade * 1500);
+    }
+
+    _dropSpot(spot) {
+        this._spots = this._spots.filter((s) => s !== spot);
+        for (const node of [spot.filter, spot.gain, spot.panner, spot.fader, spot.send]) node.disconnect();
+    }
+
+    static _point(p) {
+        if (typeof p === "function") p = p();
+        if (p.position) p = p.position;
+        return Array.isArray(p) ? [p[0], p[1], p[2]] : [p.x, p.y, p.z];
+    }
+
+    // null: no time has passed. A jump (a camera cut, a teleport) is no movement.
+    static _velocity(from, to, dt) {
+        if (dt <= 0.0005) return null;
+        const v = [0, 1, 2].map((i) => (to[i] - from[i]) / dt);
+        return Math.hypot(...v) > 250 ? [0, 0, 0] : v;
+    }
+
+    _bufferLoops(sound, options) { return options.loop === undefined ? sound.loop : !!options.loop; }
+
+    playBuffer(sound, options = {}) {
+        const { pan = 0, volume = 1, when = 0, output = null } = options, c = this.context;
+        const source = c.createBufferSource(), gainNode = c.createGain(), stereoPanner = c.createStereoPanner();
+        source.buffer = sound.buffer;
+        source.playbackRate.value = options.rate ? options.rate * (sound._times || 1) : sound.rate;
+        source.loop = this._bufferLoops(sound, options);
+        gainNode.gain.value = sound.volume * volume;
+        stereoPanner.pan.value = pan;
+        source.connect(gainNode).connect(stereoPanner).connect(output || this.bus("sounds").input);
+        source.start(Math.max(when, c.currentTime));
+        return { oscillator: source, gainNode, nodes: [source, gainNode, stereoPanner] };
+    }
+
     // Enhanced play method to handle all sound types with new options
     play(name, options = {}) {
         if (!this.enabled || !this.context) return;
 
         const sound = this.sounds.get(name);
         if (!sound) return;
+        if (options.bus && !options.output && options.bus !== (sound.type === "tracker" ? "music" : "sounds")) options = { ...options, output: this.bus(options.bus).input };
+        if (options.echo && this.room && options.position == null) return this._playAt(name, sound, options);
+        if (options.position !== undefined && options.position !== null) return this._playAt(name, sound, options);
 
         // Always prevent sound stacking - stop any existing instances of this sound
         const instances = this.soundInstances.get(name) || [];
@@ -752,6 +1131,7 @@ class ActionAudioManager {
      */
     playInstance(name, sound, options, repeatInfo) {
         let controlObject;
+        sound = this._shaped(sound, options);
 
         // Apply individual sound volume if set
         const soundVolume = options.volume !== undefined ? options.volume : this.getSoundVolume(name);
@@ -779,6 +1159,9 @@ class ActionAudioManager {
             case "tracker":
                 controlObject = this.playTracker(sound, enhancedOptions);
                 break;
+            case "buffer":
+                controlObject = this.playBuffer(sound, enhancedOptions);
+                break;
             default:
                 console.warn(`[AudioManager] Unknown sound type for ${name}`);
                 return;
@@ -791,8 +1174,10 @@ class ActionAudioManager {
                 ...controlObject,
                 name: name,
                 startTime: this.context.currentTime,
-                repeatInfo: repeatInfo
+                repeatInfo: repeatInfo,
+                options: options        // (a repeat plays with the same ones)
             };
+            if (repeatInfo.spot) repeatInfo.spot.control = instanceData;
             instances.push(instanceData);
             this.soundInstances.set(name, instances);
 
@@ -810,13 +1195,10 @@ class ActionAudioManager {
     setupSoundEndDetection(name, sound, instanceData) {
         // The tracker schedules its own completion and fires onEnd from the audio clock.
         if (sound.type === "tracker") return;
+        const options = instanceData.options || {};
+        if (sound.type === "buffer" && this._bufferLoops(sound, options)) return;      // (until it is stopped)
 
-        // Calculate sound duration
-        let duration = sound.duration || 1;
-        if (sound.envelope) {
-            const env = sound.envelope;
-            duration = (env.attack || 0.1) + (env.decay || 0.2) + (env.release || 0.3);
-        }
+        const duration = this._countedDuration(sound, options);
 
         // Set timeout to handle sound end
         const endTimeout = setTimeout(() => {
@@ -824,6 +1206,16 @@ class ActionAudioManager {
         }, duration * 1000);
 
         instanceData.endTimeout = endTimeout;
+    }
+
+    _countedDuration(sound, options) {
+        if (sound.type === "buffer") return sound.buffer.duration / ((options.rate || sound.rate) * (options.rate && sound._times || 1));
+        let duration = sound.duration || 1;
+        if (sound.envelope) {
+            const env = sound.envelope;
+            duration = (env.attack || 0.1) + (env.decay || 0.2) + (env.release || 0.3);
+        }
+        return duration;
     }
 
     /**
@@ -847,6 +1239,7 @@ class ActionAudioManager {
         if (shouldRepeat) {
             // Schedule next repeat
             const repeatTimeout = setTimeout(() => {
+                if (repeatInfo.spot && repeatInfo.spot.stopped) return;
                 const sound = this.sounds.get(name);
                 if (sound) {
                     this.playInstance(name, sound, instanceData.options || {}, repeatInfo);
@@ -858,6 +1251,7 @@ class ActionAudioManager {
             repeatTimeouts.push(repeatTimeout);
             this.repeatTimeouts.set(name, repeatTimeouts);
         } else {
+            if (repeatInfo.spot) this._spotEnds(repeatInfo.spot);
             // Sound is completely finished, call onEnd callback
             if (repeatInfo.onEnd) {
                 try {
@@ -916,6 +1310,7 @@ class ActionAudioManager {
     }
 
     stopSound(name) {
+        for (const spot of this._spots.slice()) if (spot.name === name) this._stopSpot(spot);
         // Stop all instances of this sound
         const instances = this.soundInstances.get(name) || [];
         instances.forEach((instance) => {
@@ -966,6 +1361,7 @@ class ActionAudioManager {
     }
 
     stopAllSounds() {
+        for (const spot of this._spots.slice()) this._stopSpot(spot);
         if (this.worklet) this.worklet.stopAll(0.05);
         // Stop all sound instances
         this.soundInstances.forEach((instances, name) => {
@@ -1003,8 +1399,8 @@ class ActionAudioManager {
     }
 
     // Original simple oscillator playback (enhanced with volume support)
-    playSimple(sound, { pan = 0, volume = 1.0, when = 0 } = {}) {
-        if (this._useWorklet()) {
+    playSimple(sound, { pan = 0, volume = 1.0, when = 0, output = null } = {}) {
+        if (!output && this._useWorklet()) {
             // Same envelope as the node path: 0 -> amp (attack) -> amp*sustain (decay) -> 0 (release).
             const e = sound.envelope;
             const amp = sound.amp * volume;
@@ -1042,7 +1438,7 @@ class ActionAudioManager {
 
         oscillator.connect(gainNode);
         gainNode.connect(stereoPanner);
-        stereoPanner.connect(this.masterGain);
+        stereoPanner.connect(output || this.bus("sounds").input);
 
         oscillator.start();
         oscillator.stop(now + envelope.attack + envelope.decay + envelope.release);
@@ -1051,8 +1447,8 @@ class ActionAudioManager {
     }
 
     // FM synthesis playback (enhanced with volume support)
-    playFM(sound, { pan = 0, volume = 1.0, when = 0 } = {}) {
-        if (this._useWorklet()) {
+    playFM(sound, { pan = 0, volume = 1.0, when = 0, output = null } = {}) {
+        if (!output && this._useWorklet()) {
             const id = this.worklet.voice({
                 at: when, prio: 1, osc: sound.oscillatorType, freq: sound.carrierFreq,
                 fm: { freq: sound.modulatorFreq, index: sound.modulationIndex },
@@ -1079,7 +1475,7 @@ class ActionAudioManager {
         modulatorGain.connect(carrier.frequency);
         carrier.connect(gainNode);
         gainNode.connect(stereoPanner);
-        stereoPanner.connect(this.masterGain);
+        stereoPanner.connect(output || this.bus("sounds").input);
 
         this.applyEnvelope(gainNode.gain, sound.envelope, sound.duration, volume);
 
@@ -1096,8 +1492,8 @@ class ActionAudioManager {
     }
 
     // Multi-oscillator playback (enhanced with volume support)
-    playComplex(sound, { pan = 0, volume = 1.0, when = 0 } = {}) {
-        if (this._useWorklet()) {
+    playComplex(sound, { pan = 0, volume = 1.0, when = 0, output = null } = {}) {
+        if (!output && this._useWorklet()) {
             // One voice per partial, all sharing the envelope - the same sum as the node graph.
             const env = this._envBreakpoints(sound.envelope, sound.duration, volume);
             this._voiceGains = this._voiceGains || new Map();
@@ -1116,7 +1512,7 @@ class ActionAudioManager {
 
         stereoPanner.pan.value = pan;
         masterGain.connect(stereoPanner);
-        stereoPanner.connect(this.masterGain);
+        stereoPanner.connect(output || this.bus("sounds").input);
 
         sound.frequencies.forEach((freq, i) => {
             const osc = this.context.createOscillator();
@@ -1146,8 +1542,8 @@ class ActionAudioManager {
     }
 
     // Noise generation and playback (enhanced with volume support)
-    playNoise(sound, { pan = 0, volume = 1.0, when = 0 } = {}) {
-        if (this._useWorklet()) {
+    playNoise(sound, { pan = 0, volume = 1.0, when = 0, output = null } = {}) {
+        if (!output && this._useWorklet()) {
             const f = sound.filterOptions || {};
             const id = this.worklet.voice({
                 at: when, prio: 1, osc: "noise", noise: sound.noiseType || "white",
@@ -1214,7 +1610,7 @@ class ActionAudioManager {
         noise.connect(filter);
         filter.connect(gainNode);
         gainNode.connect(stereoPanner);
-        stereoPanner.connect(this.masterGain);
+        stereoPanner.connect(output || this.bus("sounds").input);
 
         this.applyEnvelope(gainNode.gain, sound.envelope, sound.duration, volume);
 
@@ -1227,8 +1623,8 @@ class ActionAudioManager {
     }
 
     // Frequency sweep playback (enhanced with volume support)
-    playSweep(sound, { pan = 0, volume = 1.0, when = 0 } = {}) {
-        if (this._useWorklet()) {
+    playSweep(sound, { pan = 0, volume = 1.0, when = 0, output = null } = {}) {
+        if (!output && this._useWorklet()) {
             const id = this.worklet.voice({
                 at: when, prio: 1, osc: sound.oscillatorType, freq: sound.startFreq,
                 sweep: { to: sound.endFreq, dur: sound.duration },
@@ -1248,7 +1644,7 @@ class ActionAudioManager {
 
         oscillator.connect(gainNode);
         gainNode.connect(stereoPanner);
-        stereoPanner.connect(this.masterGain);
+        stereoPanner.connect(output || this.bus("sounds").input);
 
         this.applyEnvelope(gainNode.gain, sound.envelope, sound.duration, volume);
 
@@ -1401,7 +1797,7 @@ class ActionAudioManager {
 
     // The shared tracker, on the audio-thread engine when that is running.
     getTracker() {
-        if (!this.tracker) this.tracker = new ActionTracker(this.context, this.masterGain);
+        if (!this.tracker) this.tracker = new ActionTracker(this.context, this.bus("music").input);
         if (this.engine === "worklet" && this.worklet && !this.tracker.worklet) this.tracker.attachWorklet(this.worklet);
         this._attachSoundFontToTracker();
         return this.tracker;
@@ -1410,7 +1806,21 @@ class ActionAudioManager {
     playTracker(sound, options = {}) {
         this.getTracker();
         if (!this.sf2Player && ActionAudioManager.songUsesSoundFont(sound.song)) this.initializeMIDI();
-        const handle = this.tracker.play(sound.song, options);
+        // (a song that goes somewhere else gets a tracker of its own, and a SoundFont player of its own on the same samples)
+        let tracker = this.tracker;
+        if (options.output) {
+            tracker = new ActionTracker(this.context, options.output);
+            if (ActionAudioManager.songUsesSoundFont(sound.song)) {
+                const attach = () => { const own = this.sf2Player.fork(); tracker.setSoundFont(own); return own; };
+                if (this.sf2Player) attach();
+                else if (this._midiLoading) this._midiLoading.then(() => {         // (still loading: its notes join in when it is there)
+                    if (!this.sf2Player || !handle.isPlaying) return;
+                    attach();
+                    if (handle._channels && handle._song) tracker._allocSf2Channels(handle._channels, handle._song);
+                });
+            }
+        }
+        const handle = tracker.play(sound.song, options);
         return {
             stop: () => handle.stop(),
             pause: () => handle.pause(),
@@ -1539,7 +1949,8 @@ class ActionAudioManager {
     playSonicPi(sound, options = {}) {
         if (!this.enabled || !this.context) return;
         const nodeOnlyFx = (e) => (e.effects || []).some((fx) => fx.type !== "lpf");
-        if (this._useWorklet() && !sound.parsedSequence.some(nodeOnlyFx)) return this._playSonicPiWorklet(sound, options);
+        const output = options.output || null;
+        if (!output && this._useWorklet() && !sound.parsedSequence.some(nodeOnlyFx)) return this._playSonicPiWorklet(sound, options);
 
         const startTime = this.context.currentTime;
         const allNodes = [];
@@ -1702,7 +2113,7 @@ class ActionAudioManager {
             // Keep existing connections
             oscillator.connect(gainNode);
             gainNode.connect(stereoPanner);
-            stereoPanner.connect(this.masterGain);
+            stereoPanner.connect(output || this.bus("sounds").input);
 
             return { oscillator, gainNode, stereoPanner };
         };
@@ -1765,7 +2176,7 @@ class ActionAudioManager {
 
             source.buffer = this.samples.get(sampleName);
             source.connect(gainNode);
-            gainNode.connect(this.masterGain);
+            gainNode.connect(output || this.bus("sounds").input);
 
             source.playbackRate.value = params.rate || 1;
             gainNode.gain.value = params.amp || 0.5;
@@ -1811,9 +2222,9 @@ class ActionAudioManager {
                         const panner = this.context.createStereoPanner();
                         panner.pan.value = event.pan;
                         outputNode.connect(panner);
-                        panner.connect(this.masterGain);
+                        panner.connect(output || this.bus("sounds").input);
                     } else {
-                        outputNode.connect(this.masterGain);
+                        outputNode.connect(output || this.bus("sounds").input);
                     }
 
                     gainNode.gain.setValueAtTime(0, eventTime);
