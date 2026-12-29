@@ -755,6 +755,49 @@ class ObjectRenderer3D {
     static get INSTANCE_FLOATS() { return 8; }      // (pos.xyz, uniform scale) + rotation quaternion = 2 RGBA32F texels
     static get INSTANCE_TEX_W() { return 1024; }    // texels per row of the instance-data texture (matches the shader)
 
+    /**
+     * RenderableObject.uniforms: sets this object's, and puts what an earlier object set and this one doesn't back to 0. Call it with
+     * null after the last one. What a program has is asked once.
+     */
+    _setOwnUniforms(program, own) {
+        const set = this._ownSet || (this._ownSet = new Map());
+        for (const [name, u] of set) if (!own || own[name] == null) { u.data.fill(0); u.send(); set.delete(name); }
+        if (!own) return;
+        const known = this._ownUniforms || (this._ownUniforms = new WeakMap());
+        let all = known.get(program);
+        if (!all) known.set(program, (all = this._uniformsOf(program)));
+        for (const name in own) {
+            const u = all.get(name), value = own[name];
+            if (value == null) continue;
+            if (!u) {
+                console.warn(`[ObjectRenderer3D] object.uniforms: the object shader has no uniform "${name}" for numbers, or doesn't use it`);
+                all.set(name, { data: [], send() {} });         // said once
+                continue;
+            }
+            if (typeof value === "number" || typeof value === "boolean") { u.data.fill(0); u.data[0] = value; }
+            else for (let i = 0; i < u.data.length; i++) u.data[i] = value[i] || 0;
+            u.send();
+            set.set(name, u);
+        }
+    }
+
+    /** name -> { data, send() } for every uniform of the program that takes numbers. */
+    _uniformsOf(program) {
+        const gl = this.gl, all = new Map();
+        const kinds = {
+            [gl.FLOAT]: [1, "uniform1fv"], [gl.FLOAT_VEC2]: [2, "uniform2fv"], [gl.FLOAT_VEC3]: [3, "uniform3fv"], [gl.FLOAT_VEC4]: [4, "uniform4fv"],
+            [gl.INT]: [1, "uniform1iv"], [gl.INT_VEC2]: [2, "uniform2iv"], [gl.INT_VEC3]: [3, "uniform3iv"], [gl.INT_VEC4]: [4, "uniform4iv"],
+            [gl.BOOL]: [1, "uniform1iv"], [gl.FLOAT_MAT3]: [9, "uniformMatrix3fv", true], [gl.FLOAT_MAT4]: [16, "uniformMatrix4fv", true]
+        };
+        for (let i = 0, n = gl.getProgramParameter(program, gl.ACTIVE_UNIFORMS); i < n; i++) {
+            const info = gl.getActiveUniform(program, i), kind = kinds[info.type], at = kind && gl.getUniformLocation(program, info.name);
+            if (!at) continue;                               // (a texture, or part of a block)
+            const [size, call, matrix] = kind, data = new (call.endsWith("iv") ? Int32Array : Float32Array)(size * info.size);
+            all.set(info.name.replace("[0]", ""), { data, send: matrix ? () => gl[call](at, false, data) : () => gl[call](at, data) });
+        }
+        return all;
+    }
+
     /** Uniform scale of a queued transform, or -1 when it is non-uniform (not batchable). */
     _uniformScaleOf(scale) {
         if (scale === undefined || scale === null) return 1;
@@ -890,7 +933,7 @@ class ObjectRenderer3D {
                 singles = [];
                 for (const e of entries) {
                     const o = e.object;
-                    const us = o && typeof o.getBoneMatrices !== "function" && !faded(e) ? this._uniformScaleOf(e.scale) : -1;
+                    const us = o && typeof o.getBoneMatrices !== "function" && !o.uniforms && !faded(e) ? this._uniformScaleOf(e.scale) : -1;
                     if (us < 0) { singles.push(e); continue; }
                     const key = o._textureSet || null;
                     let r = bySet.get(key);
@@ -920,7 +963,7 @@ class ObjectRenderer3D {
         const offsetOf = (mesh) => (transparentPass ? mesh.opaqueCount * 4 : 0);     // transparent triangles are packed after the opaque ones (uint32)
 
         // sweep 1: single draws (the instancing uniform is off)
-        let anyRuns = false, alphaSet = false;
+        let anyRuns = false, alphaSet = false, ownSet = false;
         for (const { mesh, singles, runs } of plan) {
             if (runs) anyRuns = true;
             if (!singles.length) continue;
@@ -932,10 +975,13 @@ class ObjectRenderer3D {
                 const count = f ? mesh.opaqueCount + mesh.transparentCount : countOf(mesh), byteOffset = f ? 0 : offsetOf(mesh);
                 this.setupObjectShader(locs, camera, -1, entry.position, entry.rotation, entry.scale, entry.object);
                 if (locs.objectAlpha && (f || alphaSet)) { gl.uniform1f(locs.objectAlpha, f ? entry.alpha : 1.0); alphaSet = f; }
+                const own = (entry.object && entry.object.uniforms) || null;
+                if (own || ownSet) { this._setOwnUniforms(prog, own); ownSet = !!own; }
                 if (count > 0) gl.drawElements(gl.TRIANGLES, count, this.indexType, byteOffset);
             }
         }
         if (alphaSet) gl.uniform1f(locs.objectAlpha, 1.0);
+        if (ownSet) this._setOwnUniforms(prog, null);
 
         // sweep 2: every instanced run back to back. The instancing uniform goes on ONCE, the default (non-animated) bone block is bound once,
         // a run only needs its material textures (cached) and where its instances start; none of the per-object transform uniforms.

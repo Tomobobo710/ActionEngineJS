@@ -19,6 +19,11 @@ class RenderableObject {
         this.isStatic = true; // Default to true; renderer will bake geometry on first frame
         this.discardTriangles = false; // true: let the triangles go once the mesh is on the graphics card (big static meshes nobody asks about again)
 
+        // Uniforms of this object's own, for an object shader of the game's own: { uHurt: 0.8, uTint: [1, 0, 0] }. The shader declares
+        // them (uniform float uHurt; uniform vec3 uTint;) and they are 0 for every object that doesn't set them. Change them any time.
+        // Numbers and lists of numbers, no textures. Give them names of your own, not one of the engine's or of render({ objectUniforms }).
+        this.uniforms = null;
+
         // Internal Euler state for standard rotation handling (Radians)
         this._rotationX = 0;
         this._rotationY = 0;
