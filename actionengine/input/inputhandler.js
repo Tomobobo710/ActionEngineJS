@@ -17,6 +17,9 @@ class ActionInputHandler {
         this.gamepadConnected = false;
         this.gamepadKeyboardMirroring = true; // Default: gamepad inputs map to keyboard actions
 
+        // Called with true or false when the mouse is locked or let go of (Esc does that, and no game can stop it)
+        this.onPointerLock = null;
+
         // Analog axis layer. A physical stick and an on-screen ActionUIVirtualStick
         // write the same named slot; getVector(slot) / getAxis(slot) read it without
         // knowing the source. Sources on one slot are summed, then deadzone'd and
@@ -547,8 +550,24 @@ class ActionInputHandler {
             false
         );
 
+        // The browser says nothing about keys let go of while another window is in front: they would stay down
+        window.addEventListener("blur", () => this.releaseAll());
+
         // Block context menu when we want to use right click
         document.addEventListener("contextmenu", (e) => e.preventDefault());
+    }
+
+    /**
+     * Let go of every key, mouse button and on-screen element, as if the player had. Called when the window loses focus.
+     * Gamepads are asked every frame, and virtual buttons are the game's: both stay as they are.
+     */
+    releaseAll() {
+        const raw = this.rawState, pointer = raw.pointer;
+        for (const key of raw.keys.keys()) if (!key.startsWith("Gamepad") && !key.startsWith("Virtual_")) raw.keys.set(key, false);
+        pointer.buttons.left = pointer.buttons.right = pointer.buttons.middle = false;
+        pointer.isDown = false;
+        pointer.downTimestamp = null;
+        for (const layer of Object.values(raw.elements)) layer.forEach((element) => { element.isPressed = false; });
     }
 
     shouldPreventDefault(event) {
@@ -927,6 +946,11 @@ class ActionInputHandler {
             }
         });
 
+        document.addEventListener("pointerlockchange", () => {
+            this.rawState.pointer.movementX = this.rawState.pointer.movementY = 0;
+            if (this.onPointerLock) this.onPointerLock(this.pointerLocked);
+        });
+
         // Wheel on all three canvases (top layer would otherwise swallow it), delta
         // normalized to pixels.
         const onWheel = (e) => {
@@ -1121,6 +1145,31 @@ class ActionInputHandler {
             this._pointerOwnedByTouch = false;
         }
     }
+
+    // ---- the mouse, hidden and kept in the game: for looking around. Nothing locks it unless the game asks.
+    //
+    //   if (input.isLeftMouseButtonJustPressed()) input.lockPointer();
+    //   const turn = input.consumeLockedPointerMovement();             // once a frame
+    //   input.onPointerLock = (locked) => { if (!locked) pause(); };
+
+    /**
+     * Lock the mouse. The browser only allows it right after a click or a key press, and not for about a second after Esc:
+     * then nothing happens, so ask again at the next click. Does nothing if it is locked already.
+     */
+    lockPointer() {
+        // (the top canvas: a locked mouse sends its buttons to that element only, and from there they go down through the layers)
+        const canvas = this.canvases.debugCanvas || this.canvases.guiCanvas || this.canvases.gameCanvas;
+        if (this.pointerLocked || !canvas || !canvas.requestPointerLock) return;
+        try {
+            const asked = canvas.requestPointerLock();
+            if (asked && asked.catch) asked.catch(() => {});
+        } catch (e) { /* not allowed just now */ }
+    }
+
+    /** Give the mouse back, for a menu. */
+    unlockPointer() { if (this.pointerLocked) document.exitPointerLock(); }
+
+    get pointerLocked() { return !!document.pointerLockElement; }
 
     getLockedPointerMovement() {
         if (!document.pointerLockElement) {

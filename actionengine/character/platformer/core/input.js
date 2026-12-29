@@ -4,6 +4,7 @@
 
 class PlatformerInput {
     static sample(input, camYaw, bindings) {
+        PlatformerInput._input = input;
         const b = bindings ? { ...PlatformerInput.DEFAULT_BINDINGS, ...bindings } : PlatformerInput.DEFAULT_BINDINGS;
         let x = 0, y = 0;
         if (input.isKeyPressed(b.right)) x += 1;
@@ -56,9 +57,8 @@ class PlatformerInput {
         const edge = (name, down) => { const k = "cam_" + name + "_" + b[name]; const was = PlatformerInput._held[k]; PlatformerInput._held[k] = down; return down && !was; };
         let sx = 0, sy = 0;
         if (input.getVector) { const v = input.getVector("rightAnalog"); if (v) { sx = v.x; sy = v.y; } }
-        // a click on the game (not on UI) locks the cursor, to the engine's top canvas: while locked the browser sends mouse
-        // buttons only to the locked element, and that's where the engine listens for them
-        if (input.canvases && input.canvases.debugCanvas) PlatformerInput._lockTarget = input.canvases.debugCanvas;
+        // a click on the game (not on UI) locks the cursor
+        PlatformerInput._input = input;
         if (!PlatformerInput.isPointerLocked() && PlatformerInput.pointerLock && input.isLeftMouseButtonJustPressed && input.isLeftMouseButtonJustPressed()) {
             const p = input.getPointerPosition ? input.getPointerPosition() : null;
             if (!(p && capturesPointer && capturesPointer(p.x, p.y))) PlatformerInput.lockPointer();
@@ -79,11 +79,12 @@ class PlatformerInput {
     // Cursor lock. Locking only works from a click or key press (a browser rule); UI should unlock when it opens and lock
     // again when it closes. Set PlatformerInput.pointerLock = false to never lock on a click.
     static lockPointer() {
-        const el = PlatformerInput._lockTarget || document.body;
-        if (document.pointerLockElement || !el.requestPointerLock) return;
-        const r = el.requestPointerLock(); if (r && r.catch) r.catch(() => {});
+        if (PlatformerInput._input) return PlatformerInput._input.lockPointer();
+        // before the first frame there is no input handler to ask yet
+        if (document.pointerLockElement || !document.body.requestPointerLock) return;
+        const r = document.body.requestPointerLock(); if (r && r.catch) r.catch(() => {});
     }
-    static unlockPointer() { if (document.pointerLockElement) document.exitPointerLock(); }
+    static unlockPointer() { if (PlatformerInput._input) PlatformerInput._input.unlockPointer(); else if (document.pointerLockElement) document.exitPointerLock(); }
     static isPointerLocked() { return !!document.pointerLockElement; }
 
     // the attack button: a raw key (X) or gamepad button 2 (X on Xbox / Square on PlayStation)
@@ -126,7 +127,7 @@ PlatformerInput.DEFAULT_BINDINGS = {
 
 PlatformerInput._held = {};
 PlatformerInput.pointerLock = true;
-PlatformerInput._lockTarget = null;
+PlatformerInput._input = null;         // the engine's input handler, from the first frame on
 PlatformerInput.CAMERA_BINDINGS = {
     rotateLeft: "KeyQ", rotateRight: "KeyE", zoom: "KeyZ", angle: "KeyF", look: "KeyV",
     lookPads: [11]     // gamepad R3 (right stick click)
