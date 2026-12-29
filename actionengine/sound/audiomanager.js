@@ -427,6 +427,10 @@ class ActionAudioManager {
         }
         // `vary`, for any of them: how much the pitch differs from one time to the next. 0.06 is plenty; play() takes it too
         if (options && options.vary !== undefined) this.sounds.get(name).vary = options.vary;
+        // `range`, `echo`, `max`, for any of them: what play() and loop() go by when they aren't told otherwise
+        const usual = {};
+        for (const key of ["range", "echo", "max"]) if (options && options[key] !== undefined) usual[key] = options[key];
+        this.sounds.get(name).usual = usual;
     }
 
     initializeAudioContext() {
@@ -871,7 +875,7 @@ class ActionAudioManager {
         let L = this._loops.get(key);
         if (!L || L.name !== name || !this._spots.includes(L.spot)) {
             if (L) L.control.stop(L.fade);
-            const options = { ...o, loop: true, volume: 1, max: Infinity };
+            const options = { ...sound.usual, ...o, loop: true, volume: 1, max: Infinity };
             L = { name, options, control: this._playAt(name, sound, options, 0) };
             L.spot = this._spots[this._spots.length - 1];
             this._loops.set(key, L);
@@ -918,6 +922,7 @@ class ActionAudioManager {
     // Every kind of sound can be placed. Several of one name play at once (`max`, 8: then the oldest goes), unlike without a position.
     // How distance sounds is `audio.spatial`; anything in it can also be given to one play():
     //   range     metres at which it is half as loud. Set it by how loud the thing is: a footstep 3, a cannon 40
+    //             (createSound() takes range, echo and max as well: then every play() of that sound goes by them)
     //   rolloff   how steeply it goes from there
     //   reach     metres at which it is gone altogether (0: never quite)
     //   width     how far to the side it can go, 0 .. 1
@@ -1101,6 +1106,7 @@ class ActionAudioManager {
 
         const sound = this.sounds.get(name);
         if (!sound) return;
+        options = { ...sound.usual, ...options };
         if (options.bus && !options.output && options.bus !== (sound.type === "tracker" ? "music" : "sounds")) options = { ...options, output: this.bus(options.bus).input };
         if (options.echo && this.room && options.position == null) return this._playAt(name, sound, options);
         if (options.position !== undefined && options.position !== null) return this._playAt(name, sound, options);

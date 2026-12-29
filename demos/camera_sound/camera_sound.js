@@ -46,7 +46,11 @@ camera.stop({ finish: true });       // skipped`, text: ["A shot with from is a 
         Fire: { title: "A sound that is somewhere", code: `
 audio.listen(camera);              // every frame
 
-audio.play("boom", { position: [26, 1, -30], range: 22 });`, text: ["Quieter and duller from further off, and from its side. range is the distance at which it is half as loud: set it by how loud the thing is, a footstep 3, a cannon 40.", "Several of one name play at once when they have a position (max: 8). audio.spatial holds all the numbers: rolloff, reach, width, near, muffle, doppler."] },
+audio.play("boom", { position: [26, 1, -30], range: 22 });
+
+// or once, when you make it: every play() goes by it
+audio.createSound("boom", { samples, range: 22 }, "buffer");
+audio.play("boom", { position });`, text: ["Quieter and duller from further off, and from its side. range is the distance at which it is half as loud: set it by how loud the thing is, a footstep 3, a cannon 40.", "createSound() takes range, echo and max. What play() says goes first. Several of one name play at once when they have a position (max: 8). audio.spatial holds all the numbers: rolloff, reach, width, near, muffle, doppler."] },
         Sound: { title: "Sounds that go on, and move", code: `
 audio.createSound("wasp", { samples: data, loop: true },
                   "buffer");
@@ -223,7 +227,7 @@ audio.createSound("step", { variations: [a, b, c, d],
         audio.createSound("hum", { samples: Game.HUM(), loop: true }, "buffer");
         audio.createSound("wasp", { samples: Game.WASP(), loop: true, volume: 0.7 }, "buffer");
         audio.createSound("fire", { samples: Game.FIRE(), loop: true }, "buffer");
-        audio.createSound("boom", { samples: Game.BOOM() }, "buffer");
+        audio.createSound("boom", { samples: Game.BOOM(), range: 22 }, "buffer");
         audio.createSound("beacon", { frequency: 880, envelope: { attack: 0.01, decay: 0.1, sustain: 0.3, release: 0.35 } });
         audio.createSound("step", { variations: [0, 1, 2, 3, 4].map(Game.STEP), vary: 0.08, volume: 0.7 }, "buffer");
         audio.createSound("drill", { samples: Game.DRILL(), volume: 0.5 }, "buffer");
@@ -257,7 +261,7 @@ audio.createSound("step", { variations: [a, b, c, d],
 
     boom(p) {
         this.audio.duck(0.15, 1.6);         // (the music steps back for it)
-        this.audio.play("boom", { position: p, range: 22, output: this.echoing ? this.echo : undefined });
+        this.audio.play("boom", { position: p, output: this.echoing ? this.echo : undefined });
         // the nearer, the harder it shakes
         const d = Math.hypot(p[0] - this.camera.position.x, p[2] - this.camera.position.z);
         this.camera.shake(0.7 / (1 + d / 9));
