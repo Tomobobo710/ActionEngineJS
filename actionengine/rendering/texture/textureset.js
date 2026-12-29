@@ -27,7 +27,7 @@ class TextureSet {
 
     /**
      * Load textures from a GLB model, or straight from generated canvases (metadata.bitmap skips the PNG detour)
-     * @param {Object} model - GLB model with texture data
+     * @param {Object} model - GLB model with texture data. mipmaps: true generates mipmaps
      * @returns {Promise<void>}
      */
     async loadFromModel(model) {
@@ -51,6 +51,7 @@ class TextureSet {
         
         // Create GPU texture array
         await this._createTextureArray(loadedImages);
+        if (model.mipmaps) this._makeMipmaps();
         
         // Create material properties texture
         this._createMaterialPropertiesTexture();
@@ -59,6 +60,15 @@ class TextureSet {
         // a second time: generated layers are full-size canvases that the browser often keeps in VRAM.
         for (const img of loadedImages) if (typeof ImageBitmap !== 'undefined' && img instanceof ImageBitmap) img.close();
         this.textures = [];
+    }
+
+    // model.mipmaps: the full mip chain, trilinear and anisotropic filtering (BC7 layers bring their own mips)
+    _makeMipmaps() {
+        const gl = this.gl, T = gl.TEXTURE_2D_ARRAY, sharper = gl.getExtension("EXT_texture_filter_anisotropic");
+        gl.bindTexture(T, this.textureArray);
+        gl.generateMipmap(T);
+        gl.texParameteri(T, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+        if (sharper) gl.texParameterf(T, sharper.TEXTURE_MAX_ANISOTROPY_EXT, Math.min(8, gl.getParameter(sharper.MAX_TEXTURE_MAX_ANISOTROPY_EXT)));
     }
 
     /** True when this GL context can sample BC7 (EXT_texture_compression_bptc): every desktop GPU of the last ~15 years. */

@@ -43,10 +43,21 @@ renderer.programManager.setObjectShaderVariant("comic");
 renderer.render({ camera, renderableObjects,
     objectUniforms: (gl, program) => gl.uniform1f(
         gl.getUniformLocation(program, "uSweep"), sweep)
-});`, text: ["Replaces the look of every object. objectUniforms is called every frame with your program in use, so your own uniforms are always set. More in actionengine/gl/README.md.", "This one writes ordinary depth, not the engine's logarithmic kind. The finish has to know: finish = { linearDepth: true }. Write gl_FragDepth like the built-in shaders do, and you don't need that.", "Alpha: how solid it is. Only while the finish has reflections on (uFinishing && uSolidPass) it is how much of a mirror it is."] },
+});
+
+// for one object only: the shader says uniform float uHurt;
+box.uniforms = { uHurt: 0.8 };`, text: ["uniforms go to that object only, and are 0 for the rest: here they make the moving box blink. Numbers or lists of numbers, under names of your own. An object that has them is drawn on its own, not in a batch.", "Replaces the look of every object. objectUniforms is called every frame with your program in use, so your own uniforms are always set. More in actionengine/gl/README.md.", "This one writes ordinary depth, not the engine's logarithmic kind. The finish has to know: finish = { linearDepth: true }. Write gl_FragDepth like the built-in shaders do, and you don't need that.", "Alpha: how solid it is. Only while the finish has reflections on (uFinishing && uSolidPass) it is how much of a mirror it is."] },
         far: { title: "How far the camera sees", code: `
 camera.far = 24;      // metres. Default 10000
 camera.near = 0.02;   // 0 (the default) means 0.1`, text: ["Objects, water, sprites, lines, weather and particles all follow these. Nothing further off than far is drawn.", "near: lower it if your hero is tiny and close things get cut open."] },
+        mipmaps: { title: "Mipmapping", code: `
+const set = new TextureSet(gl);
+await set.loadFromModel({
+    textures: [canvas],
+    textureMetadata: [{ name: "tiles", bitmap: true }],
+    mipmaps: true
+});
+object._textureSet = set;`, text: ["mipmaps: true builds the mip chain once the textures are uploaded, and samples it trilinear with up to 8x anisotropy. Same picture on both strips, left without, right with. Watch the far end while the camera moves.", "Off by default. It costs a third more texture memory. Textures packed as BC7 bring their own mips and don't need it."] },
         weapon: { title: "Something in the hand, and its flash", code: `
 renderer.render({ camera, renderableObjects, particles: smoke,
     viewmodelObjects: [blaster],
@@ -133,6 +144,7 @@ renderer.finish = { toneCurve: \`
             in vec3 vNormal, vColor, vWorld;
             uniform vec3 uLightDir, uCameraPos;
             uniform float uSweep;
+            uniform float uHurt;                    // object.uniforms
             uniform bool uFinishing, uSolidPass;    // (the engine sets these)
             out vec4 fragColor;
             void main() {
@@ -143,6 +155,7 @@ renderer.finish = { toneCurve: \`
                 vec3 c = pow(vColor, vec3(1.6)) * 1.6 * steps;
                 c = mix(vec3(0.01, 0.01, 0.03), c, smoothstep(0.06, 0.12, abs(dot(n, view))));
                 c += vec3(0.4, 3.5, 6.0) * smoothstep(0.35, 0.0, abs(length(vWorld.xz) - uSweep));
+                c = mix(c, vec3(3.0, 2.6, 1.6), uHurt);
                 // alpha is how solid it is; but while the finish mirrors things, how much of a mirror it is: not at all
                 fragColor = vec4(c, uFinishing && uSolidPass ? 0.0 : 1.0);
             }`;
@@ -185,11 +198,12 @@ renderer.finish = { toneCurve: \`
         this.top = this.box(0, 0, 0, 0.9, 0.9, 0.9, "#e0483c");
         this.scene.push(this.top);
 
-        this.on = { sky: false, shadow: false, lights: false, target: false, shader: false, far: false, weapon: false };
+        this.on = { sky: false, shadow: false, lights: false, target: false, shader: false, far: false, weapon: false, mipmaps: false };
         this.mirror = 0;                    // 0 off, 1 ripples, 2 our own
         this.grade = 0;                     // 0 off, 1 night, 2 our own curve
-        this.keys = { sky: "1", shadow: "2", lights: "3", target: "4", shader: "5", far: "6", discard: "7", mirror: "8", impact: "9", grade: "0", weapon: "V" };
+        this.keys = { sky: "1", shadow: "2", lights: "3", target: "4", shader: "5", far: "6", discard: "7", mipmaps: "M", mirror: "8", impact: "9", grade: "0", weapon: "V" };
         for (const id in this.keys) input.registerAction("Demo_" + id, [(/\d/.test(this.keys[id]) ? "Digit" : "Key") + this.keys[id]]);
+        this.strips = [this.strip(-3.2, false), this.strip(3.2, true)];
         this.blaster = this.makeBlaster();
         this.flash = new ActionParticles();
         this.smoke = new ActionParticles();
@@ -218,6 +232,29 @@ renderer.finish = { toneCurve: \`
         all.isStatic = true;
         all.triangles = bars.flatMap((b) => b.triangles);
         return [all];
+    }
+
+    // a long strip on the ground, tiled with a fine painted pattern
+    strip(x, mipmaps) {
+        const canvas = document.createElement("canvas"), S = canvas.width = canvas.height = 512, g = canvas.getContext("2d"), n = 16, k = S / n;
+        for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) { g.fillStyle = (i + j) % 2 ? "#f2ead8" : "#26324a"; g.fillRect(i * k, j * k, k, k); }
+        g.fillStyle = "#d8402c";
+        for (let i = 0; i < 4; i++) { g.fillRect(i * S / 4, 0, 5, S); g.fillRect(0, i * S / 4, S, 5); }
+        const set = new TextureSet(this.renderer.gl), all = new RenderableObject(), w = 5, triangles = [], uv = (p) => ({ u: (p.x - x) / w + 0.5, v: p.z / w });
+        set.loadFromModel({ textures: [canvas], textureMetadata: [{ name: "tiles", bitmap: true }], mipmaps });
+        for (let i = 0; i < 24; i++) {
+            const z = 7 - i * w, a = new Vector3(x - w / 2, 0.03, z), b = new Vector3(x + w / 2, 0.03, z), c = new Vector3(x + w / 2, 0.03, z - w), d = new Vector3(x - w / 2, 0.03, z - w);
+            for (const corners of [[a, b, c], [a, c, d]]) {
+                const t = new Triangle(...corners, "#ffffff");
+                t.uvs = corners.map(uv);
+                t.material = { useTexture: true, textureIndex: 0 };
+                triangles.push(t);
+            }
+        }
+        all.isStatic = true;
+        all.triangles = triangles;
+        all._textureSet = set;
+        return all;
     }
 
     // a chunky toy of a weapon: barrel along +z, muzzle at [0, 0, 0.62]
@@ -368,6 +405,7 @@ renderer.finish = { toneCurve: \`
         this.camera.target = new Vector3(0, this.on.sky ? 3.4 : 1.4, 0);      // (more of the sky, if it is ours)
         this.top.position = new Vector3(Math.sin(b) * 2.4, 1.1 + Math.sin(b * 2) * 0.3, 1.4);
         this.top.rotation = new Quaternion(0, Math.sin(b), 0, Math.cos(b));
+        this.top.uniforms = this.on.shader ? { uHurt: Math.max(0, Math.sin(this.time * 6)) * 0.8 } : null;
         if (this.on.weapon) this.holdBlaster(Math.min(dt, 0.05));
     }
 
@@ -383,7 +421,7 @@ renderer.finish = { toneCurve: \`
     }
 
     action_draw() {
-        const on = this.on, R = this.renderer, renderableObjects = this.rocks ? [...this.scene, ...this.rocks] : this.scene;
+        const on = this.on, R = this.renderer, renderableObjects = on.mipmaps ? [this.scene[0], ...this.strips] : this.rocks ? [...this.scene, ...this.rocks] : this.scene;
         const frame = {
             camera: this.camera, renderableObjects,
             sky: on.sky ? (gl, camera, aspect) => this.drawSky(gl, camera, aspect) : undefined,
@@ -416,9 +454,16 @@ renderer.finish = { toneCurve: \`
             g.font = "600 17px Segoe UI, sans-serif"; g.fillStyle = i ? "#a8d8b4" : "#d8bfa4";
             g.fillText((i ? "Green rock, discardTriangles: " : "Brown rock: ") + "still holds " + held.toLocaleString("en-US") + " of " + rock.triangles.length.toLocaleString("en-US"), 1102, 373 + i * 40);
         });
+        if (on.mipmaps) ["without", "with mipmaps"].forEach((name, i) => {
+            const v = ActionParticles.viewOf(this.camera, Game.WIDTH / Game.HEIGHT), e = this.camera.position, p = [(i ? 3.2 : -3.2) - e.x, -e.y, 1 - e.z], dot = (a) => a[0] * p[0] + a[1] * p[1] + a[2] * p[2];
+            const deep = dot(v.forward), size = Game.HEIGHT / 2 / Math.tan(this.camera.fov / 2) / deep, x = Game.WIDTH / 2 + dot(v.right) * size, y = Game.HEIGHT / 2 - dot(v.up) * size;
+            g.font = "600 20px Segoe UI, sans-serif"; g.textAlign = "center";
+            g.fillStyle = "rgba(0,0,0,0.75)"; g.fillRect(x - 80, y - 22, 160, 32);
+            g.fillStyle = "#fff"; g.fillText(name, x, y + 1); g.textAlign = "left";
+        });
         this.panel.draw();
         const K = this.keys;
         this.panel.buttons([[K.sky, "Own sky", on.sky], [K.shadow, "Shadow focus", on.shadow], [K.lights, "Frame lights", on.lights], [K.target, "Own target", on.target], [K.shader, "Own shader", on.shader], [K.far, "Far 24 m", on.far],
-            [K.discard, "Discard triangles", !!this.rocks], [K.mirror, "Mirror: " + ["off", "ripples", "own"][this.mirror], this.mirror], [K.impact, "Hit!"], [K.weapon, "Weapon", on.weapon], [K.grade, "Grade: " + ["off", "night", "own curve"][this.grade], this.grade]]);
+            [K.discard, "Discard triangles", !!this.rocks], [K.mirror, "Mirror: " + ["off", "ripples", "own"][this.mirror], this.mirror], [K.impact, "Hit!"], [K.mipmaps, "Mipmaps", on.mipmaps], [K.weapon, "Weapon", on.weapon], [K.grade, "Grade: " + ["off", "night", "own curve"][this.grade], this.grade]]);
     }
 }
